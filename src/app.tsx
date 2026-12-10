@@ -1,0 +1,685 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { FormEvent, ReactNode } from 'react';
+import { createRoot } from 'react-dom/client';
+import type { Home, Lesson, Rating, ReviewCard, SearchHit, Topic, TopicDetail, TurnInput } from './shared';
+import { action, ApiError, describe, readLocal, request, SessionChanged, useOnline, useOperation, useRatingQueue, useResource, useWork, writeLocal } from './ui-state';
+import type { RatingQueue, Request } from './ui-state';
+import './app.css';
+
+type AccountHome = Home & { account: string };
+type Thread = { topicId: string; skillId: string };
+type Source = { kind: 'lesson' | 'review'; id: string; fallback?: string };
+type Route =
+  | { page: 'today' | 'topics' | 'missing' }
+  | { page: 'topic'; topicId: string }
+  | ({ page: 'lesson'; source?: Source } & Thread)
+  | { page: 'review'; topicId?: string }
+  | { page: 'search'; q: string }
+  | { page: 'settings'; back?: string };
+
+const today = '#/today';
+const topics = '#/topics';
+const settings = '#/settings';
+const authEvent = 'sneakstudy:session';
+const suggestions = ['Operating systems', 'Probability', 'Spanish conversation'];
+const dateFormat = new Intl.DateTimeFormat(undefined, { weekday: 'long', month: 'short', day: 'numeric' });
+
+function topicUrl(topicId: string) {
+  return `${topics}/${encodeURIComponent(topicId)}`;
+}
+
+function lessonUrl({ topicId, skillId }: Thread, source?: Source) {
+  const url = `${topicUrl(topicId)}/skills/${encodeURIComponent(skillId)}`;
+  if (!source) return url;
+  const query = new URLSearchParams({ kind: source.kind, source: source.id });
+  if (source.fallback) query.set('message', source.fallback);
+  return `${url}?${query}`;
+}
+
+function parseRoute(address: string): Route {
+  const question = address.indexOf('?');
+  const path = question === -1 ? address : address.slice(0, question);
+  const query = new URLSearchParams(question === -1 ? '' : address.slice(question + 1));
+  switch (path) {
+    case '': case '#': case '#/': case today: return { page: 'today' };
+    case topics: return { page: 'topics' };
+    case '#/review': return { page: 'review', topicId: query.get('topicId') || undefined };
+    case '#/search': return { page: 'search', q: query.get('q') || '' };
+    case settings: {
+      const back = query.get('back') || undefined;
+      return { page: 'settings', back: back?.startsWith(`${topics}/`) || back === topics || back === today ? back : undefined };
+    }
+  }
+  const match = /^#\/topics\/([^/]+)(?:\/skills\/([^/]+))?$/.exec(path);
+  if (match) {
+    try {
+      const topicId = decodeURIComponent(match[1]!);
+      if (!match[2]) return { page: 'topic', topicId };
+      const id = query.get('source');
+      const kind = query.get('kind');
+      const source: Source | undefined = id && (kind === 'lesson' || kind === 'review') ? { kind, id, fallback: query.get('message') || undefined } : undefined;
+      return { page: 'lesson', topicId, skillId: decodeURIComponent(match[2]), source };
+    } catch {
+      // A malformed deep link should not prevent opening the app.
+    }
+  }
+  return { page: 'missing' };
+}
+
+function useAddress() {
+  const [address, setAddress] = useState(window.location.hash);
+  useEffect(() => {
+    const onHash = () => setAddress(window.location.hash);
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
+  return address;
+}
+
+function resetRoute() {
+  window.history.replaceState(null, '', today);
+  window.dispatchEvent(new HashChangeEvent('hashchange'));
+}
+
+function PageTitle({ label, title, detail, aside }: { label?: string; title: string; detail?: string; aside?: ReactNode }) {
+  return <header className="page-title">
+    <div>{label && <p className="eyebrow">{label}</p>}<h1>{title}</h1>{detail && <p className="lede">{detail}</p>}</div>
+    {aside && <div className="page-aside">{aside}</div>}
+  </header>;
+}
+
+function Status({ children }: { children: ReactNode }) {
+  return <p className="status" role="status"><span className="status-dot" aria-hidden="true" />{children}</p>;
+}
+
+function Problem({ children, retry, label = 'Try again' }: { children: ReactNode; retry?: () => void; label?: string }) {
+  return <div className="notice error" role="alert"><span>{children}</span>{retry && <button type="button" className="text-button" onClick={retry}>{label}</button>}</div>;
+}
+
+function ConnectionPrompt({ back, text = 'Connect an OpenRouter key to start learning. Saved lessons and reviews still work without one.' }: { back: string; text?: string }) {
+  return <aside className="notice connection"><span>{text}</span><a href={`${settings}?${new URLSearchParams({ back })}`}>Connect OpenRouter</a></aside>;
+}
+
+type Session =
+  | { kind: 'loading'; label: string }
+  | { kind: 'guest'; problem?: string; signingIn?: boolean }
+  | { kind: 'error'; problem: string; retry: () => void }
+  | { kind: 'user'; home: AccountHome; version: number };
+
+function App() {
+  const [session, setSession] = useState<Session>({ kind: 'loading', label: 'Opening your study desk…' });
+  const version = useRef(0);
+  const loadSession = useCallback(async (): Promise<void> => {
+    const current = ++version.current;
+    setSession({ kind: 'loading', label: 'Opening your study desk…' });
+    try {
+      const home = await request<AccountHome>('/home');
+      if (current === version.current) setSession({ kind: 'user', home, version: current });
+    } catch (cause) {
+      if (current !== version.current) return;
+      if (cause instanceof ApiError && cause.status === 401) setSession({ kind: 'guest' });
+      else setSession({ kind: 'error', problem: describe(cause, 'Couldn’t open your study desk.'), retry: () => void loadSession() });
+    }
+  }, []);
+  useEffect(() => {
+    void loadSession();
+    const storage = (event: StorageEvent) => {
+      if (event.key !== authEvent) return;
+      resetRoute();
+      void loadSession();
+    };
+    const show = (event: PageTransitionEvent) => {
+      if (event.persisted) void loadSession();
+    };
+    window.addEventListener('storage', storage);
+    window.addEventListener('pageshow', show);
+    return () => {
+      window.removeEventListener('storage', storage);
+      window.removeEventListener('pageshow', show);
+    };
+  }, [loadSession]);
+  const expireSession = useCallback(() => {
+    ++version.current;
+    resetRoute();
+    setSession({ kind: 'guest', problem: 'Your session ended. Sign in to continue.' });
+  }, []);
+  const accountChanged = useCallback(() => {
+    resetRoute();
+    void loadSession();
+  }, [loadSession]);
+  const call = useCallback<Request>(async <T,>(path: string, init?: RequestInit) => {
+    if (session.kind !== 'user' || session.version !== version.current) throw new SessionChanged();
+    try {
+      const result = await request<T>(path, init);
+      if (session.version !== version.current) throw new SessionChanged();
+      return result;
+    } catch (cause) {
+      if (session.version !== version.current) throw new SessionChanged();
+      if (cause instanceof ApiError && cause.status === 401) {
+        expireSession();
+        throw new SessionChanged();
+      }
+      throw cause;
+    }
+  }, [session, expireSession]);
+  async function signIn(invite: string) {
+    const current = ++version.current;
+    setSession({ kind: 'guest', signingIn: true });
+    try {
+      await request('/login', action('POST', { invite }));
+    } catch (cause) {
+      if (current === version.current) setSession({ kind: 'guest', problem: describe(cause, 'Couldn’t sign in. Try again.') });
+      return;
+    }
+    if (current !== version.current) return;
+    writeLocal(authEvent, crypto.randomUUID());
+    await loadSession();
+  }
+  async function signOut() {
+    const current = ++version.current;
+    resetRoute();
+    setSession({ kind: 'loading', label: 'Signing out…' });
+    try {
+      await request('/logout', action('POST'));
+    } catch (cause) {
+      if (current !== version.current) return;
+      if (!(cause instanceof ApiError && cause.status === 401)) {
+        setSession({ kind: 'error', problem: describe(cause, 'Couldn’t confirm sign-out. Retry to finish signing out.'), retry: () => void signOut() });
+        return;
+      }
+    }
+    if (current !== version.current) return;
+    writeLocal(authEvent, crypto.randomUUID());
+    setSession({ kind: 'guest' });
+  }
+  if (session.kind === 'user') return <Workspace key={session.version} initial={session.home} call={call} signOut={signOut} accountChanged={accountChanged} />;
+  return <div className="guest-layout">
+    <header className="shell masthead"><span className="wordmark"><span aria-hidden="true" className="mark" />Sneakstudy</span><span className="eyebrow">Private pilot</span></header>
+    <main className="shell guest-main">
+      {session.kind === 'guest' ? <SignIn signIn={signIn} busy={!!session.signingIn} problem={session.problem} /> : <section className="panel guest-panel">
+        <PageTitle label="Private study desk" title="Sneakstudy" />
+        {session.kind === 'loading' ? <Status>{session.label}</Status> : <Problem retry={session.retry}>{session.problem}</Problem>}
+      </section>}
+    </main>
+  </div>;
+}
+
+function SignIn({ signIn, busy, problem }: { signIn: (invite: string) => Promise<void>; busy: boolean; problem?: string }) {
+  const [invite, setInvite] = useState('');
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (invite.trim() && !busy) void signIn(invite.trim());
+  }
+  return <section className="panel guest-panel">
+    <PageTitle label="Private study desk" title="Sign in" detail="Enter your invite code to open your study desk." />
+    <form className="form-stack" onSubmit={submit}>
+      <label htmlFor="invite">Invite code</label>
+      <input id="invite" name="invite" type="password" value={invite} onChange={e => setInvite(e.target.value)} required autoComplete="off" disabled={busy} />
+      {problem && <Problem>{problem}</Problem>}
+      <button className="button primary" disabled={busy || !invite.trim()}>{busy ? 'Signing in…' : 'Sign in'}</button>
+    </form>
+  </section>;
+}
+
+type Resume = { last?: Thread; skills: Record<string, string> };
+
+function resumeFrom(key: string): Resume {
+  const value = readLocal(key);
+  if (value) {
+    try { return JSON.parse(value) as Resume; } catch { /* an unreadable preference can be discarded */ }
+  }
+  return { skills: {} };
+}
+
+function Workspace({ initial, call, signOut, accountChanged }: { initial: AccountHome; call: Request; signOut: () => Promise<void>; accountChanged: () => void }) {
+  const [home, setHome] = useState(initial);
+  const [refreshingHome, setRefreshingHome] = useState(false);
+  const [autoPlan, setAutoPlan] = useState<string | null>(null);
+  const resumeKey = `sneakstudy:resume:${encodeURIComponent(home.account)}`;
+  const [resume, setResume] = useState(() => resumeFrom(resumeKey));
+  const markResume = useCallback((thread: Thread) => {
+    setResume(prev => prev.last?.topicId === thread.topicId && prev.last.skillId === thread.skillId ? prev : {
+      last: thread,
+      skills: { ...prev.skills, [thread.topicId]: thread.skillId },
+    });
+  }, []);
+  useEffect(() => writeLocal(resumeKey, JSON.stringify(resume)), [resume, resumeKey]);
+  const address = useAddress();
+  const route = parseRoute(address);
+  const main = useRef<HTMLElement>(null);
+  useEffect(() => {
+    main.current?.focus({ preventScroll: true });
+    window.scrollTo(0, 0);
+  }, [address]);
+  const refreshVersion = useRef(0);
+  const refreshHome = useCallback(() => {
+    const current = ++refreshVersion.current;
+    setRefreshingHome(true);
+    void call<AccountHome>('/home').then(updated => {
+      if (updated.account !== initial.account) accountChanged();
+      else if (current === refreshVersion.current) setHome(updated);
+    }).catch(() => { /* Keep showing the last known desk until the connection returns. */ }).finally(() => {
+      if (current === refreshVersion.current) setRefreshingHome(false);
+    });
+  }, [call, initial.account, accountChanged]);
+  const online = useOnline();
+  useEffect(() => {
+    window.addEventListener('online', refreshHome);
+    return () => window.removeEventListener('online', refreshHome);
+  }, [refreshHome]);
+  const lastPage = useRef(route.page);
+  useEffect(() => {
+    if (route.page === 'today' && lastPage.current !== 'today' && navigator.onLine) refreshHome();
+    lastPage.current = route.page;
+  }, [route.page, refreshHome]);
+  const queue = useRatingQueue(home.account, call, refreshHome);
+  const consumePlan = useCallback(() => setAutoPlan(null), []);
+  function topicCreated(topic: Topic) {
+    ++refreshVersion.current;
+    setRefreshingHome(false);
+    setHome(h => ({ ...h, topics: [...h.topics.filter(existing => existing.id !== topic.id), topic] }));
+    if (window.location.hash !== topics) return;
+    if (home.connected) setAutoPlan(topic.id);
+    window.location.hash = topicUrl(topic.id);
+  }
+  function updateProvider(connected: boolean) {
+    setHome(h => ({ ...h, connected }));
+    refreshHome();
+  }
+  const current = route.page === 'topic' || route.page === 'lesson' ? 'topics' : route.page === 'review' ? 'today' : route.page;
+  const lastTopic = resume.last && home.topics.find(topic => topic.id === resume.last?.topicId);
+  let page: ReactNode;
+  switch (route.page) {
+    case 'today': page = <Today home={home} refreshing={refreshingHome} resume={lastTopic ? resume.last : undefined} topic={lastTopic} />; break;
+    case 'topics': page = <Topics home={home} resume={resume} call={call} onCreate={topicCreated} />; break;
+    case 'topic': page = <TopicPage key={route.topicId} topicId={route.topicId} connected={home.connected} call={call} resume={resume.skills[route.topicId]} autoPlan={autoPlan === route.topicId} consumePlan={consumePlan} />; break;
+    case 'lesson': page = <LessonPage key={`${route.topicId}/${route.skillId}`} thread={route} source={route.source} connected={home.connected} call={call} markResume={markResume} />; break;
+    case 'review': page = <ReviewPage key={route.topicId || ''} topicId={route.topicId} topic={home.topics.find(t => t.id === route.topicId)} call={call} queue={queue} refreshHome={refreshHome} />; break;
+    case 'search': page = <SearchPage key={route.q} q={route.q} call={call} />; break;
+    case 'settings': page = <SettingsPage connected={home.connected} call={call} back={route.back} onProvider={updateProvider} signOut={signOut} />; break;
+    default: page = <><PageTitle label="Study desk" title="Page not found" detail="This link doesn’t point to a page on your study desk." /><a className="button secondary" href={today}>Back to Today</a></>;
+  }
+  return <>
+    <button className="skip" onClick={() => main.current?.focus()}>Skip to content</button>
+    <header className="shell masthead">
+      <a className="wordmark" href={today}><span aria-hidden="true" className="mark" />Sneakstudy</a>
+      <nav aria-label="Study desk" className="nav">
+        {(['today', 'topics', 'search', 'settings'] as const).map(item => <a key={item} href={`#/${item}`} aria-current={current === item ? 'page' : undefined}>{item}</a>)}
+      </nav>
+    </header>
+    <main className="shell desk" ref={main} tabIndex={-1}>
+      {!online && <div className="notice offline" role="status">Offline · You can keep reviewing questions already loaded.</div>}
+      {queue.notice && <div className="notice" role="alert"><span>{queue.notice}</span><button className="text-button" onClick={queue.dismiss}>Dismiss</button></div>}
+      {queue.pending.length > 0 && <div className="notice" role="status"><span>{queue.sending ? 'Syncing ratings…' : `Saved on this device · ${queue.pending.length} ${queue.pending.length === 1 ? 'rating' : 'ratings'} waiting to sync.`}{queue.error && <> {queue.error}</>}</span>{online && !queue.sending && <button className="text-button" onClick={() => void queue.flush()}>Retry sync</button>}</div>}
+      {page}
+    </main>
+  </>;
+}
+
+function Today({ home, refreshing, resume, topic }: { home: Home; refreshing: boolean; resume?: Thread; topic?: Topic }) {
+  const count = home.dueCount;
+  return <>
+    <PageTitle label="Study desk" title="Today" aside={<time className="eyebrow">{dateFormat.format(new Date())}</time>} />
+    <div className="today-grid">
+      <section className="panel featured" aria-labelledby="due-heading" aria-busy={refreshing}>
+        <p className="eyebrow">Review queue</p>
+        <div className="due-line"><span className="due-number" data-testid="due-count">{count}</span><h2 id="due-heading">{count === 1 ? 'question due' : 'questions due'}</h2></div>
+        {!count && refreshing ? <Status>Checking for due questions…</Status> : <p>{count ? 'Take a minute to recall what you learned. You can stop after any question.' : 'Nothing due right now. New reviews will show up here when they’re ready.'}</p>}
+        {!!count && <a className="button primary" href="#/review">Quick review</a>}
+      </section>
+      <section className="panel" aria-labelledby="resume-heading">
+        <p className="eyebrow">Learning</p>
+        <h2 id="resume-heading">{resume && topic ? topic.name : 'Pick up a topic'}</h2>
+        <p>{resume && topic ? 'Return to the lesson where you left off.' : home.topics.length ? 'Open a topic map to see your skills and choose a lesson.' : 'Choose a topic and work through one skill at a time.'}</p>
+        <a className="button secondary" href={resume && topic ? lessonUrl(resume) : topics}>{resume && topic ? 'Resume lesson' : 'Browse topics'}</a>
+      </section>
+    </div>
+    {!home.connected && <ConnectionPrompt back={today} />}
+  </>;
+}
+
+function Topics({ home, resume, call, onCreate }: { home: Home; resume: Resume; call: Request; onCreate: (topic: Topic) => void }) {
+  const [name, setName] = useState('');
+  const [error, setError] = useState('');
+  const [creating, setCreating] = useState('');
+  async function create(value: string) {
+    const trimmed = value.trim();
+    if (!trimmed || creating) return;
+    const existing = home.topics.find(topic => topic.name.toLowerCase() === trimmed.toLowerCase());
+    if (existing) { window.location.hash = topicUrl(existing.id); return; }
+    setCreating(trimmed);
+    setError('');
+    try {
+      onCreate(await call<Topic>('/topics', action('POST', { name: trimmed })));
+    } catch (cause) {
+      setError(describe(cause, 'Couldn’t create this topic. Try again.'));
+    } finally {
+      setCreating('');
+    }
+  }
+  return <>
+    <PageTitle label="Learn" title="Topics" detail="Choose what to learn, then work through one skill at a time." />
+    <section className="panel" aria-labelledby="your-topics">
+      <h2 id="your-topics">Your topics</h2>
+      {!home.topics.length ? <p className="muted">No topics yet. Start with an idea below.</p> : <ul className="plain-list topics-list">
+        {home.topics.map(topic => {
+          const skillId = resume.skills[topic.id];
+          return <li key={topic.id}><a className="row-title" href={topicUrl(topic.id)}>{topic.name}</a>{skillId && <a href={lessonUrl({ topicId: topic.id, skillId })} aria-label={`Resume ${topic.name}`}>Resume</a>}</li>;
+        })}
+      </ul>}
+    </section>
+    <section className="panel" aria-labelledby="start-topic">
+      <h2 id="start-topic">Start a topic</h2>
+      <div className="actions suggestions" aria-label="Suggested topics">
+        {suggestions.filter(suggestion => !home.topics.some(topic => topic.name.toLowerCase() === suggestion.toLowerCase())).map(suggestion => <button key={suggestion} type="button" className="button secondary" onClick={() => void create(suggestion)} disabled={!!creating}>{suggestion}</button>)}
+      </div>
+      <form className="form-stack" onSubmit={event => { event.preventDefault(); void create(name); }}>
+        <label htmlFor="topic-name">Or name your own topic</label>
+        <div className="field-row"><input required id="topic-name" maxLength={120} value={name} onChange={e => setName(e.target.value)} placeholder="e.g. How compilers work" disabled={!!creating} /><button className="button primary" disabled={!!creating || !name.trim()}>Create topic</button></div>
+      </form>
+      {creating && <Status>Creating {creating}…</Status>}
+      {error && <Problem>{error}</Problem>}
+    </section>
+    {!home.connected && <ConnectionPrompt back={topics} />}
+  </>;
+}
+
+const planJob = (topic: TopicDetail) => topic.plan;
+const turnJob = (lesson: Lesson) => lesson.turn;
+
+function TopicPage({ topicId, connected, call, resume, autoPlan, consumePlan }: { topicId: string; connected: boolean; call: Request; resume?: string; autoPlan: boolean; consumePlan: () => void }) {
+  const path = `/topics/${encodeURIComponent(topicId)}`;
+  const topic = useWork<TopicDetail>(call, path, planJob);
+  const operation = useOperation<{ id: string }, TopicDetail>(call, `${path}/plan`, topic.setValue);
+  const usable = topic.value;
+  useEffect(() => {
+    if (!usable || !autoPlan) return;
+    consumePlan();
+    if (connected && !usable.plan && !usable.skills.length) void operation.send({ id: crypto.randomUUID() });
+  }, [usable, autoPlan, connected, consumePlan, operation.send]);
+  if (!usable) return <>
+    <a className="back-link" href={topics}>← Topics</a>
+    <PageTitle label="Learn" title="Topic map" />
+    {topic.error ? <Problem retry={topic.retry}>{topic.error}</Problem> : <Status>Opening topic map…</Status>}
+  </>;
+  const { name, skills, plan } = usable;
+  const busy = topic.waiting || operation.sending || (autoPlan && connected && !plan && !skills.length);
+  const resumeSkill = skills.find(skill => skill.id === resume);
+  function startPlan() {
+    void operation.send({ id: crypto.randomUUID() });
+  }
+  return <>
+    <a className="back-link" href={topics}>← Topics</a>
+    <PageTitle label="Topic map" title={name} detail="See what you’ve practiced and choose what to learn next." aside={<a className="button secondary" href={`#/review?${new URLSearchParams({ topicId })}`}>Review this topic</a>} />
+    {resumeSkill && <div className="notice"><span>Last lesson · {resumeSkill.name}</span><a href={lessonUrl({ topicId, skillId: resumeSkill.id })}>Resume lesson</a></div>}
+    <section className="panel" aria-labelledby="skills-heading">
+      <h2 id="skills-heading">Skills</h2>
+      {busy && <Status>Planning your topic map…</Status>}
+      {topic.pollError && <Problem retry={topic.retryPoll} label="Check progress">{topic.pollError}</Problem>}
+      {operation.error && <Problem retry={connected && operation.last ? () => void operation.send(operation.last!) : undefined} label="Retry planning">{operation.error}</Problem>}
+      {plan?.status === 'failed' && !operation.error && !busy && <Problem retry={connected ? startPlan : undefined} label="Retry planning">{plan.error || 'The topic map couldn’t be planned.'}</Problem>}
+      {skills.length > 0 ? <ol className="plain-list skills-list">
+        {skills.map((skill, index) => <li key={skill.id}>
+          <span className="ordinal" aria-hidden="true">{String(index + 1).padStart(2, '0')}</span>
+          <div className="skill-name">
+            <a className="row-title" href={lessonUrl({ topicId, skillId: skill.id })}>{skill.name}</a>
+            {index === 0 && <span className="muted recommended">Recommended start</span>}
+          </div>
+          <span className={`badge level-${skill.level.toLowerCase()}`}>{skill.level}</span>
+        </li>)}
+      </ol> : !busy && !operation.error && plan?.status !== 'failed' && <>
+        <p className="muted">No skills yet. Planning suggests a few branches and a good place to begin.</p>
+        {connected && <button className="button primary" onClick={startPlan}>Plan topic</button>}
+      </>}
+    </section>
+    {!connected && <ConnectionPrompt back={topicUrl(topicId)} />}
+  </>;
+}
+
+function LessonPage({ thread, source, connected, call, markResume }: { thread: Thread; source?: Source; connected: boolean; call: Request; markResume: (thread: Thread) => void }) {
+  const { topicId, skillId } = thread;
+  const topicPath = `/topics/${encodeURIComponent(topicId)}`;
+  const path = `${topicPath}/skills/${encodeURIComponent(skillId)}`;
+  const info = useResource<TopicDetail>(call, topicPath);
+  const lesson = useWork<Lesson>(call, path, turnJob);
+  const [answer, setAnswer] = useState('');
+  const operation = useOperation<TurnInput, Lesson>(call, path, (result, input) => {
+    lesson.setValue(result);
+    if (input.kind === 'answer') setAnswer('');
+  });
+  const { value } = lesson;
+  const started = value !== null && (value.messages.length > 0 || value.turn?.status === 'done');
+  const sourceId = source?.id;
+  const sourceKind = source?.kind;
+  const fallbackSource = source?.fallback;
+  const ready = value !== null && info.value !== null;
+  const [missingSource, setMissingSource] = useState(false);
+  useEffect(() => {
+    if (!sourceId && (started || lesson.waiting)) markResume({ topicId, skillId });
+  }, [started, lesson.waiting, sourceId, topicId, skillId, markResume]);
+  useEffect(() => {
+    if (!sourceId || !ready) { setMissingSource(false); return; }
+    const target = document.getElementById(`${sourceKind === 'review' ? 'saved' : 'message'}-${sourceId}`)
+      ?? (fallbackSource ? document.getElementById(`message-${fallbackSource}`) : null);
+    setMissingSource(!target);
+    if (!target) return;
+    const frame = window.requestAnimationFrame(() => {
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ block: 'center' });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [sourceId, sourceKind, fallbackSource, ready]);
+  const skill = info.value?.skills.find(item => item.id === skillId);
+  if (!ready || !value || !skill) return <>
+    <a className="back-link" href={topicUrl(topicId)}>← Topic map</a>
+    <PageTitle label="Learn" title="Lesson" />
+    {info.error ? <Problem retry={info.retry}>{info.error}</Problem> : lesson.error ? <Problem retry={lesson.retry}>{lesson.error}</Problem> : ready ? <Problem>This skill isn’t on the topic map.</Problem> : <Status>Opening lesson…</Status>}
+  </>;
+  const busy = operation.sending || lesson.waiting;
+  const prior = operation.last;
+  function sendTurn(input: TurnInput) {
+    markResume({ topicId, skillId });
+    void operation.send(input);
+  }
+  function submitAnswer(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (answer.trim()) sendTurn({ id: crypto.randomUUID(), kind: 'answer', text: answer.trim() });
+  }
+  return <>
+    <a className="back-link" href={topicUrl(topicId)}>← {info.value?.name || 'Topic map'}</a>
+    <PageTitle label="Lesson" title={skill.name} />
+    {missingSource && <div className="notice" role="status">That source is no longer visible. The rest of the lesson is below.</div>}
+    {value.messages.length > 0 && <ol className="plain-list transcript" aria-label="Lesson history" aria-live="polite" aria-relevant="additions">
+      {value.messages.map(message => <li key={message.id} id={`message-${message.id}`} tabIndex={-1} className={`message ${message.role}`}>
+        <p className="eyebrow">{message.role === 'learner' ? 'You' : 'Tutor'}</p>
+        <div className="message-text">{message.text}</div>
+      </li>)}
+    </ol>}
+    {busy && <Status>{started ? 'The tutor is working…' : 'Opening your first question…'}</Status>}
+    {lesson.pollError && <Problem retry={lesson.retryPoll} label="Check progress">{lesson.pollError}</Problem>}
+    {operation.error && <Problem retry={connected && prior ? () => sendTurn(prior) : undefined} label="Retry turn">{operation.error}</Problem>}
+    {value.turn?.status === 'failed' && !operation.error && !busy && <Problem retry={connected && prior ? () => sendTurn({ ...prior, id: crypto.randomUUID() }) : undefined} label="Retry turn">{value.turn.error || 'The tutor couldn’t finish this turn.'}</Problem>}
+    {!connected && <ConnectionPrompt back={lessonUrl(thread, source)} text="Connect an OpenRouter key to continue with the tutor. Lesson history and saved reviews are still available." />}
+    {connected && !operation.error && (!started ? !busy && <section className="panel featured" aria-labelledby="placement-heading">
+      <h2 id="placement-heading">Start where you are</h2>
+      <p>Try a few short placement questions, or skip straight to the lesson.</p>
+      <div className="actions">
+        <button className="button primary" onClick={() => sendTurn({ id: crypto.randomUUID(), kind: 'start', placement: true })}>Start placement</button>
+        <button className="button secondary" onClick={() => sendTurn({ id: crypto.randomUUID(), kind: 'start', placement: false })}>Skip placement</button>
+      </div>
+    </section> : <section className="panel reply-panel" aria-labelledby="reply-heading">
+      <h2 id="reply-heading">Your turn</h2>
+      <form className="form-stack" onSubmit={submitAnswer}>
+        <label htmlFor="lesson-answer">Your answer or question</label>
+        <textarea id="lesson-answer" rows={3} value={answer} onChange={e => setAnswer(e.target.value)} disabled={busy} placeholder="Write what you think, or ask a question…" />
+        <div className="actions"><button className="button primary" disabled={busy || !answer.trim()}>Send answer</button></div>
+      </form>
+      <div className="actions help-actions" aria-label="Tutor help">
+        {([['hint', 'Hint'], ['tell', 'Just tell me'], ['easier', 'Make it easier'], ['harder', 'Make it harder']] as const).map(([kind, label]) => <button key={kind} type="button" className="button secondary" disabled={busy} onClick={() => sendTurn({ id: crypto.randomUUID(), kind })}>{label}</button>)}
+      </div>
+    </section>)}
+    {(started || value.saved.length > 0) && <section className="panel saved-panel" aria-labelledby="saved-heading">
+      <h2 id="saved-heading">Saved for review</h2>
+      {value.saved.length === 0 ? <p className="muted">No prompts saved yet. They’ll appear here as you cover ideas worth revisiting.</p> : <ul className="plain-list saved-list">{value.saved.map(item => <li id={`saved-${item.id}`} tabIndex={-1} key={item.id}>
+        <a href={lessonUrl(thread, { kind: 'review', id: item.id })}>{item.prompt}</a>
+      </li>)}</ul>}
+    </section>}
+  </>;
+}
+
+function ReviewPage({ topicId, topic, call, queue, refreshHome }: { topicId?: string; topic?: Topic; call: Request; queue: RatingQueue; refreshHome: () => void }) {
+  const [excluded] = useState(queue.cardIds);
+  const path = topicId ? `/review?${new URLSearchParams({ topicId })}` : '/review';
+  const batch = useResource<ReviewCard[]>(call, path);
+  const [index, setIndex] = useState(0);
+  const [revealed, setRevealed] = useState(false);
+  const [flagging, setFlagging] = useState(false);
+  const [note, setNote] = useState('');
+  const [error, setError] = useState('');
+  const handled = useRef<string | null>(null);
+  const nextPrompt = useRef<HTMLHeadingElement>(null);
+  const cards = excluded.size ? batch.value?.filter(card => !excluded.has(card.id)) : batch.value;
+  const card = cards?.[index];
+  useEffect(() => {
+    if (index > 0) nextPrompt.current?.focus({ preventScroll: true });
+  }, [index]);
+  function advance() {
+    setRevealed(false);
+    setIndex(n => n + 1);
+  }
+  function rate(rating: Rating) {
+    if (!card || handled.current === card.id) return;
+    setError('');
+    setNote('');
+    const saved = queue.enqueue({ id: crypto.randomUUID(), cardId: card.id, revision: card.revision, rating });
+    if (!saved) { setError('Couldn’t save this rating on this device. It hasn’t been submitted.'); return; }
+    handled.current = card.id;
+    advance();
+  }
+  async function flag() {
+    if (!card || handled.current === card.id) return;
+    handled.current = card.id;
+    setFlagging(true);
+    setError('');
+    setNote('');
+    try {
+      await call(`/review/${encodeURIComponent(card.id)}/flag`, action('POST'));
+      setNote('Question flagged and removed from this batch.');
+      advance();
+      refreshHome();
+    } catch (cause) {
+      handled.current = null;
+      setError(describe(cause, 'Couldn’t flag this question. Try again.'));
+    } finally {
+      setFlagging(false);
+    }
+  }
+  const back = topicId ? topicUrl(topicId) : today;
+  return <>
+    <a className="back-link" href={back}>{topicId ? '← Topic map' : '← Today'}</a>
+    <PageTitle label={topic?.name || 'Practice'} title="Quick review" aside={card && <span className="eyebrow" aria-live="polite">{index + 1} / {cards?.length}</span>} />
+    {note && <div className="notice" role="status">{note}</div>}
+    {error && <Problem>{error}</Problem>}
+    {!cards ? batch.error ? <Problem retry={batch.retry}>{batch.error}</Problem> : <Status>Loading due questions…</Status> : !card ? <section className="panel featured">
+      <h2 ref={nextPrompt} tabIndex={-1}>{index ? 'Review complete' : 'Nothing due'}</h2>
+      <p>{index ? 'That’s the end of this batch. You can come back whenever you’re ready.' : 'There are no questions to review right now.'}</p>
+      <a className="button primary" href={back}>{topicId ? 'Back to topic' : 'Back to Today'}</a>
+    </section> : <section className="panel featured review-card" key={card.id} data-testid="review-card">
+      <p className="eyebrow">{card.topicName}</p>
+      <h2 className="question" tabIndex={-1} ref={nextPrompt}>{card.prompt}</h2>
+      {!revealed ? <>
+        <p className="muted">Think of your answer before you reveal it.</p>
+        <button className="button primary" onClick={() => setRevealed(true)} disabled={flagging}>Reveal answer</button>
+      </> : <>
+        <div className="revealed" aria-live="polite"><p className="eyebrow">Answer</p><div className="message-text">{card.answer}</div></div>
+        <p className="rating-label">How did it go?</p>
+        <div className="rating-actions" aria-label="Rate this answer">
+          <button className="button secondary" disabled={flagging} onClick={() => rate('again')}>Again</button>
+          <button className="button secondary" disabled={flagging} onClick={() => rate('hard')}>Hard</button>
+          <button className="button primary" disabled={flagging} onClick={() => rate('good')}>Got it</button>
+        </div>
+      </>}
+      <footer className="review-footer">
+        <button className="text-button" disabled={flagging} onClick={() => void flag()}>{flagging ? 'Flagging…' : 'Flag question'}</button>
+        <a href={lessonUrl(card, { kind: 'review', id: card.id, fallback: card.sourceId })}>Lesson source</a>
+      </footer>
+    </section>}
+    {card && <a className="done-link" href={back}>Done for now</a>}
+  </>;
+}
+
+function SearchPage({ q, call }: { q: string; call: Request }) {
+  const [input, setInput] = useState(q);
+  const search = useResource<SearchHit[]>(call, q ? `/search?${new URLSearchParams({ q })}` : null);
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const query = input.trim();
+    const target = query ? `#/search?${new URLSearchParams({ q: query })}` : '#/search';
+    if (query && window.location.hash === target) search.retry();
+    else window.location.hash = target;
+  }
+  return <>
+    <PageTitle label="Return" title="Search" detail="Find a saved prompt or a moment from an earlier lesson." />
+    <section className="panel">
+      <form className="form-stack" role="search" onSubmit={submit}>
+        <label htmlFor="search-query">Search your study history</label>
+        <div className="field-row"><input id="search-query" type="search" value={input} onChange={e => setInput(e.target.value)} placeholder="e.g. copy-on-write" /><button className="button primary">Search</button></div>
+      </form>
+    </section>
+    {q && <section className="panel" aria-labelledby="results-heading">
+      <h2 id="results-heading">Results</h2>
+      {search.error ? <Problem retry={search.retry}>{search.error}</Problem> : !search.value ? <Status>Searching…</Status> : !search.value.length ? <p>No results for “{q}”. Try a different keyword.</p> : <ul className="plain-list results">
+        {search.value.map(hit => <li key={`${hit.kind}-${hit.id}`}>
+          <p className="eyebrow">{hit.kind === 'review' ? 'Saved prompt' : 'Lesson'}</p>
+          <a className="row-title" href={lessonUrl(hit, hit.kind === 'review' ? { kind: 'review', id: hit.id, fallback: hit.sourceId } : { kind: 'lesson', id: hit.sourceId })}>{hit.title}</a>
+          <p>{hit.excerpt}</p>
+        </li>)}
+      </ul>}
+    </section>}
+  </>;
+}
+
+function SettingsPage({ connected, call, back, onProvider, signOut }: { connected: boolean; call: Request; back?: string; onProvider: (connected: boolean) => void; signOut: () => Promise<void> }) {
+  const [key, setKey] = useState('');
+  const [busy, setBusy] = useState<'connect' | 'remove' | null>(null);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  async function change(remove: boolean) {
+    if (busy || (!remove && !key.trim())) return;
+    setBusy(remove ? 'remove' : 'connect');
+    setError('');
+    setNotice('');
+    try {
+      await call('/provider', remove ? action('DELETE') : action('PUT', { key: key.trim() }));
+      onProvider(!remove);
+      setKey('');
+      setNotice(remove ? 'OpenRouter key removed.' : connected ? 'OpenRouter key replaced.' : 'OpenRouter key connected.');
+    } catch (cause) {
+      setError(describe(cause, 'Couldn’t update your OpenRouter key. Try again.'));
+    } finally {
+      setBusy(null);
+    }
+  }
+  return <>
+    <PageTitle label="Study desk" title="Settings" />
+    <section className="panel" aria-labelledby="provider-heading">
+      <div className="settings-heading"><h2 id="provider-heading">OpenRouter</h2><span className={`badge ${connected ? 'level-independent' : ''}`}>{connected ? 'Key connected' : 'No key connected'}</span></div>
+      <p>New plans and tutor replies use your OpenRouter key. You can read saved lessons, search, and review without it.</p>
+      <form className="form-stack" onSubmit={event => { event.preventDefault(); void change(false); }}>
+        <label htmlFor="provider-key">{connected ? 'New OpenRouter key' : 'OpenRouter key'}</label>
+        <div className="field-row"><input id="provider-key" type="password" autoComplete="off" spellCheck={false} value={key} onChange={e => setKey(e.target.value)} disabled={!!busy} required /><button className="button primary" disabled={!!busy || !key.trim()}>{busy === 'connect' ? 'Saving key…' : connected ? 'Replace key' : 'Connect key'}</button></div>
+      </form>
+      {connected && <div className="remove-row"><button className="text-button" disabled={!!busy} onClick={() => void change(true)}>{busy === 'remove' ? 'Removing key…' : 'Remove key'}</button></div>}
+      {notice && <div className="notice" role="status">{notice}</div>}
+      {error && <Problem>{error}</Problem>}
+      {back && <a className="done-link" href={back}>Back to studying</a>}
+    </section>
+    <section className="panel" aria-labelledby="account-heading">
+      <h2 id="account-heading">Session</h2>
+      <p>Sign out when you’re done on this device.</p>
+      <button className="button secondary" onClick={() => void signOut()}>Sign out</button>
+    </section>
+  </>;
+}
+
+createRoot(document.getElementById('root')!).render(<App />);

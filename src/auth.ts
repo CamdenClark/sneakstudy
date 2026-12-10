@@ -1,78 +1,81 @@
-import { createMiddleware } from "hono/factory";
-import { getCookie, setCookie, deleteCookie } from "hono/cookie";
-import { WorkOS } from "@workos-inc/node";
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 
-type Env = {
-  Bindings: {
-    WORKOS_API_KEY: string;
-    WORKOS_CLIENT_ID: string;
-    WORKOS_REDIRECT_URI?: string;
-    WORKOS_COOKIE_PASSWORD: string;
-  };
-  Variables: {
-    userId: string;
-    email: string;
-  };
-};
+const accountPattern = /^[a-z0-9][a-z0-9-]{0,31}$/;
+const secretPattern = /^[a-f0-9]{64}$/;
+const sessionSeconds = 14 * 24 * 60 * 60;
 
-const SESSION_COOKIE = "wos-session";
-
-export async function getSessionFromCookie(c: {
-  env: Env["Bindings"];
-  sessionData: string | undefined;
-}) {
-  if (!c.sessionData) return null;
-
-  const workos = new WorkOS(c.env.WORKOS_API_KEY, { clientId: c.env.WORKOS_CLIENT_ID });
-  const session = workos.userManagement.loadSealedSession({
-    sessionData: c.sessionData,
-    cookiePassword: c.env.WORKOS_COOKIE_PASSWORD,
-  });
-
-  const result = await session.authenticate();
-  if (result.authenticated) {
-    return { user: result.user, sessionId: result.sessionId };
-  }
-
-  // Try refresh
-  const refreshResult = await session.refresh();
-  if (refreshResult.authenticated) {
-    return {
-      user: refreshResult.user,
-      sessionId: refreshResult.sessionId,
-      sealedSession: refreshResult.sealedSession,
-    };
-  }
-
-  return null;
+function hash(value: string) {
+  return createHash('sha256').update(value).digest();
 }
 
-export { SESSION_COOKIE };
+export function pilotInvites(raw: string | undefined): Record<string, unknown> {
+  if (!raw) return {};
+  const value: unknown = JSON.parse(raw);
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('Invalid pilot configuration.');
+  }
+  return value as Record<string, unknown>;
+}
 
-export const authMiddleware = createMiddleware<Env>(async (c, next) => {
-  const sessionData = getCookie(c, SESSION_COOKIE);
+function parseCredential(value: string) {
+  const [account, secret, extra] = value.split('.');
+  if (extra !== undefined || !account || !secret || !accountPattern.test(account) || !secretPattern.test(secret)) {
+    return null;
+  }
+  return { account, secret };
+}
 
-  const session = await getSessionFromCookie({
-    env: c.env,
-    sessionData,
-  });
+export function checkInvite(entered: string, invites: Record<string, unknown>): string | null {
+  const parts = parseCredential(entered);
+  if (!parts) return null;
+  const configured = Object.hasOwn(invites, parts.account) ? invites[parts.account] : null;
+  return typeof configured === 'string' && secretPattern.test(configured)
+    && timingSafeEqual(hash(configured), hash(parts.secret)) ? parts.account : null;
+}
 
-  if (!session) {
-    deleteCookie(c, SESSION_COOKIE);
-    return c.json({ error: "Unauthorized" }, 401);
+function cookieOptions(url: URL) {
+  const local = url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  return { name: local ? 'sneakstudy_local' : '__Host-sneakstudy', secure: local ? '' : '; Secure' };
+}
+
+export function sessionFromCookie(request: Request, url: URL, invites: Record<string, unknown>) {
+  const prefix = `${cookieOptions(url).name}=`;
+  const raw = request.headers.get('cookie')?.split(';').map((part) => part.trim())
+    .find((part) => part.startsWith(prefix))?.slice(prefix.length);
+  const parts = raw && parseCredential(raw);
+  if (!parts || !Object.hasOwn(invites, parts.account)) return null;
+  const invite = invites[parts.account];
+  return typeof invite === 'string' && secretPattern.test(invite) ? parts : null;
+}
+
+export function sessionCookie(url: URL, value: string) {
+  const { name, secure } = cookieOptions(url);
+  return `${name}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${value ? sessionSeconds : 0}${secure}`;
+}
+
+export class Sessions {
+  constructor(private readonly sql: SqlStorage) {
+    sql.exec(`
+      CREATE TABLE IF NOT EXISTS app_session (digest TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS app_session_expiry ON app_session(expires_at);
+    `);
   }
 
-  if (session.sealedSession) {
-    setCookie(c, SESSION_COOKIE, session.sealedSession, {
-      httpOnly: true,
-      secure: true,
-      sameSite: "Lax",
-      path: "/",
-    });
+  issue() {
+    const token = randomBytes(32).toString('hex');
+    const now = Date.now();
+    this.sql.exec('DELETE FROM app_session WHERE expires_at <= ?', now);
+    this.sql.exec('INSERT INTO app_session VALUES (?, ?)', hash(token).toString('hex'), now + sessionSeconds * 1000);
+    return token;
   }
 
-  c.set("userId", session.user.id);
-  c.set("email", session.user.email);
+  has(token: string) {
+    return secretPattern.test(token) && !!this.sql.exec(
+      'SELECT 1 FROM app_session WHERE digest = ? AND expires_at > ?', hash(token).toString('hex'), Date.now(),
+    ).toArray()[0];
+  }
 
-  await next();
-});
+  revoke(token: string) {
+    this.sql.exec('DELETE FROM app_session WHERE digest = ?', hash(token).toString('hex'));
+  }
+}

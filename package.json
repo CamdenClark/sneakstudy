@@ -3,15 +3,32 @@
   "packageManager": "pnpm@10.33.0",
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy --minify",
-    "cf-typegen": "wrangler types --env-interface CloudflareBindings"
+    "dev": "vite build && wrangler dev",
+    "build": "vite build",
+    "check": "tsc --noEmit",
+    "test": "pnpm build && wrangler deploy --dry-run --outdir .wrangler/test-worker && node --test test/worker.test.mjs",
+    "deploy": "pnpm build && wrangler deploy --minify"
   },
   "dependencies": {
-    "@workos-inc/node": "^8.11.1",
-    "hono": "^4.12.9"
+    "@earendil-works/chord": "1.9.1",
+    "@earendil-works/pi-ai": "1.9.1",
+    "@earendil-works/pi-durable": "1.9.1",
+    "@earendil-works/pi-schema": "1.9.1",
+    "@earendil-works/pi-telemetry": "1.9.1",
+    "agents": "0.36.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "ts-fsrs": "5.4.1",
+    "zod": "4.6.7"
   },
   "devDependencies": {
-    "wrangler": "^4.21.0"
+    "@cloudflare/workers-types": "5.20261209.1",
+    "@types/node": "^22.0.0",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "miniflare": "5.20261208.1",
+    "typescript": "6.0.3",
+    "vite": "8.4.2",
+    "wrangler": "4.173.1"
   }
 }

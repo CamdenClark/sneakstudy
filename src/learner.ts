@@ -1,0 +1,112 @@
+import { DurableObject } from 'cloudflare:workers';
+import { z } from 'zod';
+import { sessionCookie, Sessions } from './auth';
+import { ApiError, json, readJson } from './http';
+import { Memory } from './memory';
+import { ProviderCredential } from './provider';
+import type { Home } from './shared';
+import { Tutor, TutorError } from './tutor';
+
+export interface Env {
+  LEARNER: DurableObjectNamespace<Learner>;
+  ASSETS: Fetcher;
+  PILOT_INVITES?: string;
+  CREDENTIAL_KEY?: string;
+}
+
+export const sessionHeader = 'x-sneakstudy-session';
+
+const id = z.uuid();
+const topicBody = z.object({ name: z.string().trim().min(2).max(80) });
+const planBody = z.object({ id });
+const turnBody = z.discriminatedUnion('kind', [
+  z.object({ id, kind: z.literal('start'), placement: z.boolean() }),
+  z.object({ id, kind: z.literal('answer'), text: z.string().trim().min(1).max(3000) }),
+  z.object({ id, kind: z.enum(['hint', 'tell', 'easier', 'harder']) }),
+]);
+const ratingBody = z.object({ id, cardId: id, revision: z.int().nonnegative(), rating: z.enum(['again', 'hard', 'good']) });
+const providerBody = z.object({ key: z.string().trim().regex(/^sk-or-[A-Za-z0-9_-]{24,250}$/) });
+
+export class Learner extends DurableObject<Env> {
+  private readonly sessions = new Sessions(this.ctx.storage.sql);
+  private readonly memory = new Memory(this.ctx.storage);
+  private readonly credential = new ProviderCredential(this.ctx.storage, this.env.CREDENTIAL_KEY, this.ctx.id.toString());
+  private readonly tutor = new Tutor(this, this.ctx.storage, {
+    getKey: () => this.credential.get(),
+    saveCard: (input) => this.memory.saveCard(input),
+    indexLesson: (source) => this.memory.indexLesson(source),
+  });
+
+  issueSession() {
+    return this.sessions.issue();
+  }
+
+  override async fetch(request: Request): Promise<Response> {
+    const token = request.headers.get(sessionHeader);
+    if (!token || !this.sessions.has(token)) return json({ error: 'Sign in to Sneakstudy.' }, 401);
+    const url = new URL(request.url);
+    const method = request.method;
+    const parts = url.pathname.split('/').slice(2);
+    const [resource, resourceId, action, itemId] = parts;
+    const top = parts.length === 1;
+    try {
+      if (top && resource === 'logout' && method === 'POST') {
+        this.sessions.revoke(token);
+        return json({ ok: true }, 200, sessionCookie(url, ''));
+      }
+      if (top && resource === 'home' && method === 'GET') {
+        return json({
+          account: this.ctx.id.toString(),
+          topics: this.tutor.listTopics(),
+          dueCount: this.memory.dueCount(),
+          connected: await this.credential.connected(),
+        } satisfies Home);
+      }
+      if (top && resource === 'provider') {
+        if (method === 'PUT') {
+          const { key } = await readJson(request, providerBody);
+          await this.credential.connect(key);
+          return json({ ok: true });
+        }
+        if (method === 'DELETE') {
+          await this.credential.disconnect();
+          return json({ ok: true });
+        }
+      }
+      if (resource === 'topics') {
+        if (top && method === 'POST') {
+          const { name } = await readJson(request, topicBody);
+          return json(this.tutor.createTopic(name), 201);
+        }
+        if (parts.length === 2 && method === 'GET') return json(await this.tutor.getTopic(resourceId));
+        if (parts.length === 3 && action === 'plan' && method === 'POST') {
+          const input = await readJson(request, planBody);
+          return json(await this.tutor.plan(resourceId, input.id));
+        }
+        if (parts.length === 4 && action === 'skills') {
+          if (method === 'GET') return json(await this.tutor.getLesson(resourceId, itemId));
+          if (method === 'POST') return json(await this.tutor.turn(resourceId, itemId, await readJson(request, turnBody)));
+        }
+      }
+      if (resource === 'review') {
+        if (top && method === 'GET') return json(this.memory.due(url.searchParams.get('topicId')));
+        if (top && method === 'POST') {
+          this.memory.rate(await readJson(request, ratingBody));
+          return json({ ok: true });
+        }
+        if (parts.length === 3 && action === 'flag' && method === 'POST') {
+          this.memory.flag(resourceId);
+          return json({ ok: true });
+        }
+      }
+      if (top && resource === 'search' && method === 'GET') {
+        return json(this.memory.search(url.searchParams.get('q')?.trim().slice(0, 180) ?? ''));
+      }
+      return json({ error: 'Not found.' }, 404);
+    } catch (error) {
+      if (error instanceof ApiError || error instanceof TutorError) return json({ error: error.message }, error.status);
+      console.error('Sneakstudy learner request failed:', error instanceof Error ? error.name : 'unknown');
+      return json({ error: 'Something went wrong. Try again.' }, 500);
+    }
+  }
+}
