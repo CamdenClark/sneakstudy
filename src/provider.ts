@@ -79,7 +79,7 @@ export class ProviderCredential {
     const local = url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
     if (url.protocol !== 'https:' && !local) throw new ApiError(400, 'Use HTTPS to connect OpenRouter.');
     if (back !== undefined && (back.length > 2048 || /[\s\\]/.test(back)
-      || !/^#\/(?:today|topics(?:\/[\w-]+(?:\/skills\/[\w-]+)?)?)(?:\?[^#]*)?$/.test(back))) {
+      || !/^#\/(?:today|topics(?:\/[\w-]+(?:\/skills\/[\w-]+(?:\/diagnostic)?)?)?)(?:\?[^#]*)?$/.test(back))) {
       throw new ApiError(400, 'The return route is invalid.');
     }
     this.credentialSecret();

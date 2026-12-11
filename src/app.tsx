@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
-import type { Home, Lesson, Rating, ReviewCard, SearchHit, Topic, TopicDetail, TurnInput } from './shared';
+import type { Diagnostic, DiagnosticInput, Home, Lesson, Rating, ReviewCard, SearchHit, Skill, Topic, TopicDetail, TurnInput } from './shared';
+import { TUTOR_MODEL } from './model';
 import { action, ApiError, describe, readLocal, request, SessionChanged, useOnline, useOperation, useRatingQueue, useResource, useWork, writeLocal } from './ui-state';
 import type { RatingQueue, Request } from './ui-state';
 import './app.css';
@@ -9,11 +10,14 @@ import './app.css';
 type AccountHome = Home & { account: string };
 type Thread = { topicId: string; skillId: string };
 type Source = { kind: 'lesson' | 'review'; id: string; fallback?: string };
+type ResumePoint = Thread & { page: 'diagnostic' | 'lesson'; previousLessonId?: string };
+type ResumeUpdate = (thread: Thread, page: ResumePoint['page'], active: boolean) => void;
 type ConnectionResult = 'connected' | 'failed' | 'cancelled';
 type Route =
   | { page: 'today' | 'topics' | 'missing' }
   | { page: 'topic'; topicId: string }
-  | ({ page: 'lesson'; source?: Source } & Thread)
+  | ({ page: 'diagnostic' } & Thread)
+  | ({ page: 'lesson'; source?: Source; autoStart: boolean } & Thread)
   | { page: 'review'; topicId?: string }
   | { page: 'search'; q: string }
   | { page: 'settings'; back?: string; connection?: ConnectionResult };
@@ -25,16 +29,36 @@ const authEvent = 'sneakstudy:session';
 const suggestions = ['Operating systems', 'Probability', 'Spanish conversation'];
 const dateFormat = new Intl.DateTimeFormat(undefined, { weekday: 'long', month: 'short', day: 'numeric' });
 
-function topicUrl(topicId: string) {
-  return `${topics}/${encodeURIComponent(topicId)}`;
+function topicPath(topicId: string) {
+  return `/topics/${encodeURIComponent(topicId)}`;
 }
 
-function lessonUrl({ topicId, skillId }: Thread, source?: Source) {
-  const url = `${topicUrl(topicId)}/skills/${encodeURIComponent(skillId)}`;
-  if (!source) return url;
+function topicUrl(topicId: string) {
+  return `#${topicPath(topicId)}`;
+}
+
+function skillPath({ topicId, skillId }: Thread) {
+  return `${topicPath(topicId)}/skills/${encodeURIComponent(skillId)}`;
+}
+
+function diagnosticUrl(thread: Thread) {
+  return `#${skillPath(thread)}/diagnostic`;
+}
+
+function lessonUrl(thread: Thread, source?: Source, autoStart = false) {
+  const url = `#${skillPath(thread)}`;
+  if (!source) return autoStart ? `${url}?start=1` : url;
   const query = new URLSearchParams({ kind: source.kind, source: source.id });
   if (source.fallback) query.set('message', source.fallback);
   return `${url}?${query}`;
+}
+
+function activityUrl(point: ResumePoint) {
+  return point.page === 'diagnostic' ? diagnosticUrl(point) : lessonUrl(point);
+}
+
+function skillUrl(topicId: string, skill: Skill) {
+  return activityUrl({ topicId, skillId: skill.id, page: skill.started ? 'lesson' : 'diagnostic' });
 }
 
 function parseRoute(address: string): Route {
@@ -53,15 +77,17 @@ function parseRoute(address: string): Route {
       return { page: 'settings', back: back?.startsWith(`${topics}/`) || back === topics || back === today ? back : undefined, connection };
     }
   }
-  const match = /^#\/topics\/([^/]+)(?:\/skills\/([^/]+))?$/.exec(path);
+  const match = /^#\/topics\/([^/]+)(?:\/skills\/([^/]+)(\/diagnostic)?)?$/.exec(path);
   if (match) {
     try {
       const topicId = decodeURIComponent(match[1]!);
       if (!match[2]) return { page: 'topic', topicId };
+      const skillId = decodeURIComponent(match[2]);
+      if (match[3]) return { page: 'diagnostic', topicId, skillId };
       const id = query.get('source');
       const kind = query.get('kind');
       const source: Source | undefined = id && (kind === 'lesson' || kind === 'review') ? { kind, id, fallback: query.get('message') || undefined } : undefined;
-      return { page: 'lesson', topicId, skillId: decodeURIComponent(match[2]), source };
+      return { page: 'lesson', topicId, skillId, source, autoStart: !source && query.get('start') === '1' };
     } catch {
       // A malformed deep link should not prevent opening the app.
     }
@@ -190,7 +216,7 @@ function SignIn({ problem }: { problem?: string }) {
   </section>;
 }
 
-type Resume = { last?: Thread; skills: Record<string, string> };
+type Resume = { last?: Thread; skills: Record<string, ResumePoint | string> };
 
 function resumeFrom(key: string): Resume {
   const value = readLocal(key);
@@ -200,16 +226,55 @@ function resumeFrom(key: string): Resume {
   return { skills: {} };
 }
 
+function activityFor(resume: Resume, topicId: string) {
+  const point = resume.skills[topicId];
+  return typeof point === 'string' ? undefined : point;
+}
+
 function Workspace({ initial, call, signOut, accountChanged }: { initial: AccountHome; call: Request; signOut: () => void; accountChanged: () => void }) {
   const [home, setHome] = useState(initial);
   const [refreshingHome, setRefreshingHome] = useState(false);
   const [createdTopic, setCreatedTopic] = useState<Topic | null>(null);
   const resumeKey = `sneakstudy:resume:${encodeURIComponent(home.account)}`;
   const [resume, setResume] = useState(() => resumeFrom(resumeKey));
-  const markResume = useCallback((thread: Thread) => {
-    setResume(prev => prev.last?.topicId === thread.topicId && prev.last.skillId === thread.skillId ? prev : {
-      last: thread,
-      skills: { ...prev.skills, [thread.topicId]: thread.skillId },
+  const resumeOnLoad = useRef(resume);
+  useEffect(() => {
+    const abort = new AbortController();
+    for (const [topicId, skillId] of Object.entries(resumeOnLoad.current.skills)) {
+      if (typeof skillId !== 'string') continue;
+      // Older versions remembered a single lesson/assessment URL. Resolve the actual activity before linking to it.
+      void call<TopicDetail>(topicPath(topicId), { signal: abort.signal }).then(topic => {
+        if (abort.signal.aborted) return;
+        const skill = topic.skills.find(item => item.id === skillId);
+        const page = skill?.started ? 'lesson' : skill?.diagnostic === 'ready' ? 'diagnostic' : null;
+        setResume(prev => {
+          if (prev.skills[topicId] !== skillId) return prev;
+          const skills = { ...prev.skills };
+          if (page) skills[topicId] = { topicId, skillId, page };
+          else delete skills[topicId];
+          return { skills, last: !page && prev.last?.topicId === topicId ? undefined : prev.last };
+        });
+      }).catch(() => { /* Keep the old pointer to resolve next time the desk opens. */ });
+    }
+    return () => abort.abort();
+  }, [call]);
+  const markResume = useCallback<ResumeUpdate>(({ topicId, skillId }, page, active) => {
+    setResume(prev => {
+      const saved = activityFor(prev, topicId);
+      const matches = saved?.skillId === skillId && saved.page === page;
+      if (!active) {
+        if (!matches) return prev;
+        const skills = { ...prev.skills };
+        if (saved.previousLessonId) skills[topicId] = { topicId, skillId: saved.previousLessonId, page: 'lesson' };
+        else delete skills[topicId];
+        if (prev.last?.topicId !== topicId) return { skills, last: prev.last };
+        const next = skills[topicId] ?? Object.values(skills).find(point => typeof point !== 'string');
+        return { skills, last: next && typeof next !== 'string' ? { topicId: next.topicId, skillId: next.skillId } : undefined };
+      }
+      if (matches && prev.last?.topicId === topicId) return prev;
+      const thread = { topicId, skillId };
+      const previousLessonId = page === 'diagnostic' ? saved?.page === 'lesson' ? saved.skillId : saved?.previousLessonId : undefined;
+      return { last: thread, skills: { ...prev.skills, [topicId]: { ...thread, page, previousLessonId } } };
     });
   }, []);
   useEffect(() => writeLocal(resumeKey, JSON.stringify(resume)), [resume, resumeKey]);
@@ -255,14 +320,16 @@ function Workspace({ initial, call, signOut, accountChanged }: { initial: Accoun
     setHome(h => ({ ...h, connected }));
     refreshHome();
   }
-  const current = route.page === 'topic' || route.page === 'lesson' ? 'topics' : route.page === 'review' ? 'today' : route.page;
-  const lastTopic = resume.last && home.topics.find(topic => topic.id === resume.last?.topicId);
+  const current = route.page === 'topic' || route.page === 'diagnostic' || route.page === 'lesson' ? 'topics' : route.page === 'review' ? 'today' : route.page;
+  const last = resume.last && activityFor(resume, resume.last.topicId);
+  const lastTopic = last && home.topics.find(topic => topic.id === last.topicId);
   let page: ReactNode;
   switch (route.page) {
-    case 'today': page = <Today home={home} refreshing={refreshingHome} resume={lastTopic ? resume.last : undefined} topic={lastTopic} />; break;
+    case 'today': page = <Today home={home} refreshing={refreshingHome} resume={last} topic={lastTopic} />; break;
     case 'topics': page = <Topics home={home} resume={resume} call={call} onCreate={topicCreated} />; break;
-    case 'topic': page = <TopicPage key={route.topicId} topicId={route.topicId} connected={home.connected} call={call} resume={resume.skills[route.topicId]} created={createdTopic?.id === route.topicId ? createdTopic : undefined} />; break;
-    case 'lesson': page = <LessonPage key={`${route.topicId}/${route.skillId}`} thread={route} source={route.source} connected={home.connected} call={call} markResume={markResume} />; break;
+    case 'topic': page = <TopicPage key={route.topicId} topicId={route.topicId} connected={home.connected} call={call} resume={activityFor(resume, route.topicId)} created={createdTopic?.id === route.topicId ? createdTopic : undefined} />; break;
+    case 'diagnostic': page = <DiagnosticPage key={`${route.topicId}/${route.skillId}`} thread={route} connected={home.connected} call={call} markResume={markResume} />; break;
+    case 'lesson': page = <LessonPage key={`${route.topicId}/${route.skillId}`} thread={route} source={route.source} autoStart={route.autoStart} connected={home.connected} call={call} markResume={markResume} />; break;
     case 'review': page = <ReviewPage key={route.topicId || ''} topicId={route.topicId} topic={home.topics.find(t => t.id === route.topicId)} call={call} queue={queue} refreshHome={refreshHome} />; break;
     case 'search': page = <SearchPage key={route.q} q={route.q} call={call} />; break;
     case 'settings': page = <SettingsPage connected={home.connected} call={call} back={route.back} connection={route.connection} onProvider={updateProvider} signOut={signOut} />; break;
@@ -285,8 +352,9 @@ function Workspace({ initial, call, signOut, accountChanged }: { initial: Accoun
   </>;
 }
 
-function Today({ home, refreshing, resume, topic }: { home: Home; refreshing: boolean; resume?: Thread; topic?: Topic }) {
+function Today({ home, refreshing, resume, topic }: { home: Home; refreshing: boolean; resume?: ResumePoint; topic?: Topic }) {
   const count = home.dueCount;
+  const activity = resume?.page === 'diagnostic' ? 'diagnostic' : 'lesson';
   return <>
     <PageTitle label="Study desk" title="Today" aside={<time className="eyebrow">{dateFormat.format(new Date())}</time>} />
     <div className="today-grid">
@@ -299,8 +367,8 @@ function Today({ home, refreshing, resume, topic }: { home: Home; refreshing: bo
       <section className="panel" aria-labelledby="resume-heading">
         <p className="eyebrow">Learning</p>
         <h2 id="resume-heading">{resume && topic ? topic.name : 'Pick up a topic'}</h2>
-        <p>{resume && topic ? 'Return to the lesson where you left off.' : home.topics.length ? 'Open a topic map to see your skills and choose a lesson.' : 'Choose a topic and work through one skill at a time.'}</p>
-        <a className="button secondary" href={resume && topic ? lessonUrl(resume) : topics}>{resume && topic ? 'Resume lesson' : 'Browse topics'}</a>
+        <p>{resume && topic ? `Return to the ${activity} where you left off.` : home.topics.length ? 'Open a topic map to see your skills and choose what to learn next.' : 'Choose a topic and work through one skill at a time.'}</p>
+        <a className="button secondary" href={resume && topic ? activityUrl(resume) : topics}>{resume && topic ? `Resume ${activity}` : 'Browse topics'}</a>
       </section>
     </div>
     {!home.connected && <ConnectionPrompt back={today} />}
@@ -331,8 +399,8 @@ function Topics({ home, resume, call, onCreate }: { home: Home; resume: Resume; 
       <h2 id="your-topics">Your topics</h2>
       {!home.topics.length ? <p className="muted">No topics yet.</p> : <ul className="plain-list topics-list">
         {home.topics.map(topic => {
-          const skillId = resume.skills[topic.id];
-          return <li key={topic.id}><a className="row-title" href={topicUrl(topic.id)}>{topic.name}</a>{skillId && <a href={lessonUrl({ topicId: topic.id, skillId })} aria-label={`Resume ${topic.name}`}>Resume</a>}</li>;
+          const point = activityFor(resume, topic.id);
+          return <li key={topic.id}><a className="row-title" href={topicUrl(topic.id)}>{topic.name}</a>{point && <a href={activityUrl(point)} aria-label={`Resume ${topic.name} ${point.page}`}>Resume {point.page}</a>}</li>;
         })}
       </ul>}
     </section>
@@ -351,12 +419,27 @@ function Topics({ home, resume, call, onCreate }: { home: Home; resume: Resume; 
   </>;
 }
 
-const planJob = (topic: TopicDetail) => topic.plan;
+const diagnosticLabel: Record<Skill['diagnostic'], string> = {
+  unprepared: 'Diagnostic not prepared',
+  preparing: 'Diagnostic queued',
+  ready: 'Diagnostic ready',
+  passed: 'Passed',
+  'needs-lesson': 'Needs lesson',
+  failed: 'Diagnostic unavailable',
+};
+const unfinished = (skill: Skill) => skill.diagnostic !== 'passed' && skill.level !== 'Independent';
+const mapJob = (topic: TopicDetail) => {
+  if (topic.plan?.status === 'pending') return topic.plan;
+  const queued = topic.skills.find(skill => skill.diagnostic === 'preparing');
+  return queued ? { id: queued.id, status: 'pending' as const } : null;
+};
+const generationJob = (diagnostic: Diagnostic) => diagnostic.generation;
 const turnJob = (lesson: Lesson) => lesson.turn;
+const openingJob = (lesson: Lesson) => lesson.started || lesson.turn?.status === 'pending' ? lesson.turn : lesson.preparation;
 
-function TopicPage({ topicId, connected, call, resume, created }: { topicId: string; connected: boolean; call: Request; resume?: string; created?: Topic }) {
-  const path = `/topics/${encodeURIComponent(topicId)}`;
-  const topic = useWork<TopicDetail>(call, path, planJob);
+function TopicPage({ topicId, connected, call, resume, created }: { topicId: string; connected: boolean; call: Request; resume?: ResumePoint; created?: Topic }) {
+  const path = topicPath(topicId);
+  const topic = useWork<TopicDetail>(call, path, mapJob);
   const operation = useOperation<{ id: string }, TopicDetail>(call, `${path}/plan`, topic.setValue);
   const usable = topic.value;
   if (!usable) return <>
@@ -365,15 +448,16 @@ function TopicPage({ topicId, connected, call, resume, created }: { topicId: str
     {topic.error ? <Problem retry={topic.retry}>{topic.error}</Problem> : <Status>{created ? 'Building subtopics…' : 'Opening topic map…'}</Status>}
   </>;
   const { name, skills, plan } = usable;
-  const busy = topic.waiting || operation.sending;
-  const resumeSkill = skills.find(skill => skill.id === resume);
+  const busy = plan?.status === 'pending' || operation.sending;
+  const recommended = skills.find(unfinished);
+  const resumeSkill = resume && skills.find(skill => skill.id === resume.skillId && (resume.page === 'lesson' ? skill.started : skill.diagnostic === 'ready'));
   function startPlan() {
     void operation.send({ id: crypto.randomUUID() });
   }
   return <>
     <a className="back-link" href={topics}>← Topics</a>
     <PageTitle label="Topic map" title={name} detail={skills.length ? 'Choose what to learn next.' : undefined} aside={skills.length > 0 && <a href={`#/review?${new URLSearchParams({ topicId })}`}>Review this topic</a>} />
-    {resumeSkill && <div className="notice"><span>Last lesson · {resumeSkill.name}</span><a href={lessonUrl({ topicId, skillId: resumeSkill.id })}>Resume lesson</a></div>}
+    {resume && resumeSkill && <div className="notice"><span>{resume.page === 'diagnostic' ? 'Last diagnostic' : 'Last lesson'} · {resumeSkill.name}</span><a href={activityUrl(resume)}>Resume {resume.page}</a></div>}
     <section className="panel" aria-labelledby="skills-heading">
       <h2 id="skills-heading">Subtopics</h2>
       {busy && <Status>Building subtopics…</Status>}
@@ -384,10 +468,13 @@ function TopicPage({ topicId, connected, call, resume, created }: { topicId: str
         {skills.map((skill, index) => <li key={skill.id}>
           <span className="ordinal" aria-hidden="true">{String(index + 1).padStart(2, '0')}</span>
           <div className="skill-name">
-            <a className="row-title" href={lessonUrl({ topicId, skillId: skill.id })}>{skill.name}</a>
-            {index === 0 && <span className="muted recommended">Recommended start</span>}
+            <a className="row-title" href={skillUrl(topicId, skill)}>{skill.name}</a>
+            {skill.id === recommended?.id && <span className="muted recommended">Recommended next</span>}
           </div>
-          <span className={`badge level-${skill.level.toLowerCase()}`}>{skill.level}</span>
+          <div className="skill-badges">
+            <span className={`badge diagnostic-${skill.diagnostic}`}>{diagnosticLabel[skill.diagnostic]}</span>
+            <span className={`badge level-${skill.level.toLowerCase()}`}>{skill.level}</span>
+          </div>
         </li>)}
       </ol> : !busy && !operation.error && !plan && <>
         <p className="muted">This topic doesn’t have subtopics yet.</p>
@@ -398,46 +485,143 @@ function TopicPage({ topicId, connected, call, resume, created }: { topicId: str
   </>;
 }
 
-function LessonPage({ thread, source, connected, call, markResume }: { thread: Thread; source?: Source; connected: boolean; call: Request; markResume: (thread: Thread) => void }) {
-  const { topicId, skillId } = thread;
-  const topicPath = `/topics/${encodeURIComponent(topicId)}`;
-  const path = `${topicPath}/skills/${encodeURIComponent(skillId)}`;
-  const info = useResource<TopicDetail>(call, topicPath);
-  const lesson = useWork<Lesson>(call, path, turnJob);
-  const [answer, setAnswer] = useState('');
+function useConflictOperation<Input extends { id: string }, Result>(call: Request, path: string, accept: (value: Result, input: Input) => void) {
   const [conflict, setConflict] = useState(false);
-  const callTurn: Request = async <T,>(url: string, init?: RequestInit) => {
+  const mutate = useCallback<Request>(async <T,>(url: string, init?: RequestInit) => {
     try {
       return await call<T>(url, init);
     } catch (cause) {
       setConflict(cause instanceof ApiError && cause.status === 409);
       throw cause;
     }
-  };
-  const operation = useOperation<TurnInput, Lesson>(callTurn, path, (result, input) => {
-    lesson.setValue(result);
+  }, [call]);
+  return { ...useOperation(mutate, path, accept), conflict };
+}
+
+function DiagnosticPage({ thread, connected, call, markResume }: { thread: Thread; connected: boolean; call: Request; markResume: ResumeUpdate }) {
+  const { topicId, skillId } = thread;
+  const path = `${skillPath(thread)}/diagnostic`;
+  const info = useResource<TopicDetail>(call, topicPath(topicId));
+  const diagnostic = useWork<Diagnostic>(call, path, generationJob);
+  const { setValue: setDiagnostic } = diagnostic;
+  const accept = useCallback((result: Diagnostic) => {
+    setDiagnostic(result);
+    if (result.progress?.status === 'complete') markResume({ topicId, skillId }, 'diagnostic', false);
+  }, [setDiagnostic, topicId, skillId, markResume]);
+  const operation = useConflictOperation<DiagnosticInput, Diagnostic>(call, path, accept);
+  const { progress, generation } = diagnostic.value ?? {};
+  const skill = info.value?.skills.find(item => item.id === skillId);
+  const question = progress?.status === 'active' ? progress.question : null;
+  const heading = useRef<HTMLHeadingElement>(null);
+  const step = skill && (question?.id ?? progress?.status);
+  useEffect(() => {
+    if (step) heading.current?.focus();
+  }, [step]);
+  const status = progress?.status;
+  useEffect(() => {
+    if (status) markResume({ topicId, skillId }, 'diagnostic', status === 'active');
+  }, [status, topicId, skillId, markResume]);
+  const back = <a className="back-link" href={topicUrl(topicId)}>← {info.value?.name ?? 'Topic map'}</a>;
+  const title = <PageTitle label="Diagnostic" title={skill?.name ?? 'Diagnostic'} />;
+  if (!diagnostic.value || !info.value || !skill) return <>
+    {back}
+    {title}
+    {info.error ? <Problem retry={info.retry}>{info.error}</Problem> : diagnostic.error ? <Problem retry={diagnostic.retry}>{diagnostic.error}</Problem> : info.value && !skill ? <Problem>This skill isn’t on the topic map.</Problem> : <Status>Opening diagnostic…</Status>}
+  </>;
+  const { last, sending, error, conflict, send } = operation;
+  const busy = sending || diagnostic.waiting;
+  const retry = conflict ? () => window.location.reload() : last && (last.kind === 'choice' || connected) ? () => void send(last) : undefined;
+  const errors = <>
+    {diagnostic.pollError && <Problem retry={diagnostic.retryPoll} label="Check progress">{diagnostic.pollError}</Problem>}
+    {error && <Problem retry={retry} label={conflict ? 'Refresh diagnostic' : last?.kind === 'choice' ? 'Retry answer' : 'Retry diagnostic'}>{error}</Problem>}
+  </>;
+  const skip = <a className="diagnostic-skip" href={lessonUrl(thread)}>Skip to lesson</a>;
+  const connect = <ConnectionPrompt back={diagnosticUrl(thread)} text="Connect OpenRouter to prepare the diagnostic." />;
+  if (progress?.status === 'complete') {
+    const skills = info.value.skills;
+    const current = skills.indexOf(skill);
+    const next = progress.passed ? skills.find((item, index) => index > current && unfinished(item)) : undefined;
+    return <>
+      {back}
+      {title}
+      <section className="panel featured diagnostic" aria-labelledby="diagnostic-result">
+        <h2 id="diagnostic-result" ref={heading} tabIndex={-1}>{progress.passed ? 'Passed' : 'Needs lesson'}</h2>
+        <p>{progress.correct} of {progress.total} correct</p>
+        <p className="muted">{progress.passed ? 'You can move on without a lesson for this subskill.' : 'A short lesson will cover what you missed.'}</p>
+        {progress.passed
+          ? <a className="button primary" href={next ? skillUrl(topicId, next) : topicUrl(topicId)}>{next ? 'Next subskill' : 'Back to topic'}</a>
+          : <a className="button primary" href={lessonUrl(thread, undefined, true)}>Start lesson</a>}
+      </section>
+    </>;
+  }
+  function prepare() {
+    void send({ id: crypto.randomUUID(), kind: 'prepare' });
+  }
+  return <>
+    {back}
+    {title}
+    {progress?.status === 'active' ? <section className="diagnostic" aria-labelledby="diagnostic-question" aria-busy={busy}>
+      <p className="diagnostic-progress" id="diagnostic-progress">Question {progress.number} of {progress.total}</p>
+      <h2 id="diagnostic-question" aria-describedby="diagnostic-progress" ref={heading} tabIndex={-1}>{progress.question.text}</h2>
+      <ul className="plain-list diagnostic-options">
+        {progress.question.options.map((text, option) => <li key={option}>
+          <button type="button" className="button secondary" disabled={busy || !!error} onClick={() => void send({ id: crypto.randomUUID(), kind: 'choice', questionId: progress.question.id, option })}>{text}</button>
+        </li>)}
+      </ul>
+      {errors}
+      {skip}
+    </section> : <section className="diagnostic" aria-busy={busy}>
+      {busy && <Status>Preparing diagnostic…</Status>}
+      {errors}
+      {!busy && <>
+        {!error && generation?.status === 'failed' && <Problem retry={connected ? prepare : undefined} label="Retry diagnostic">{generation.error || 'Couldn’t prepare the diagnostic.'}</Problem>}
+        {!connected ? connect : !error && !generation && <div className="actions"><button type="button" className="button primary" onClick={prepare}>Prepare diagnostic</button></div>}
+      </>}
+      {skip}
+    </section>}
+  </>;
+}
+
+type StartInput = Extract<TurnInput, { kind: 'start' }>;
+
+function LessonPage({ thread, source, autoStart, connected, call, markResume }: { thread: Thread; source?: Source; autoStart: boolean; connected: boolean; call: Request; markResume: ResumeUpdate }) {
+  const { topicId, skillId } = thread;
+  const path = skillPath(thread);
+  const info = useResource<TopicDetail>(call, topicPath(topicId));
+  const [deferredStart, setDeferredStart] = useState<StartInput | null>(null);
+  const lesson = useWork<Lesson>(call, path, !source && (autoStart || deferredStart) ? openingJob : turnJob);
+  const [answer, setAnswer] = useState('');
+  const { setValue: setLesson } = lesson;
+  const accept = useCallback((result: Lesson, input: TurnInput) => {
+    setLesson(result);
     if (input.kind === 'answer') setAnswer('');
-  });
+    if (input.kind === 'start') setDeferredStart(result.preparation?.status === 'pending' ? input : null);
+  }, [setLesson]);
+  const operation = useConflictOperation<TurnInput, Lesson>(call, path, accept);
   const { value } = lesson;
   const started = value?.started ?? false;
-  const placement = value?.placement;
-  const question = placement?.status === 'active' ? placement.question : null;
-  const assessmentHeading = useRef<HTMLHeadingElement>(null);
+  const prep = value?.preparation?.status;
   const busy = operation.sending || lesson.waiting;
-  const resumable = started || !!placement || lesson.waiting;
+  const skill = info.value?.skills.find(item => item.id === skillId);
+  const readyDraft = prep === 'done' && skill?.diagnostic === 'needs-lesson';
+  const canStart = connected || readyDraft;
   const sourceId = source?.id;
   const sourceKind = source?.kind;
   const fallbackSource = source?.fallback;
   const ready = value !== null && info.value !== null;
   const showHistory = started || !!sourceId;
-  const showResult = placement?.status === 'complete' && !busy;
+  const passed = skill?.diagnostic === 'passed';
+  const { last: prior, send, error, conflict } = operation;
+  const openDraft = autoStart && !prior && readyDraft;
   const [missingSource, setMissingSource] = useState(false);
   useEffect(() => {
-    if (!sourceId && resumable) markResume({ topicId, skillId });
-  }, [resumable, sourceId, topicId, skillId, markResume]);
+    if (!sourceId && started) markResume({ topicId, skillId }, 'lesson', true);
+  }, [started, sourceId, topicId, skillId, markResume]);
   useEffect(() => {
-    if (ready && !sourceId) assessmentHeading.current?.focus();
-  }, [ready, sourceId, question?.id, showResult]);
+    if (!skill || sourceId || started || passed || !canStart || busy || error) return;
+    if (deferredStart) void send(deferredStart);
+    else if (openDraft) void send({ id: crypto.randomUUID(), kind: 'start' });
+  }, [skill, sourceId, started, passed, canStart, busy, error, deferredStart, openDraft, send]);
   useEffect(() => {
     if (!sourceId || !ready || !showHistory) { setMissingSource(false); return; }
     const target = document.getElementById(`${sourceKind === 'review' ? 'saved' : 'message'}-${sourceId}`)
@@ -450,20 +634,18 @@ function LessonPage({ thread, source, connected, call, markResume }: { thread: T
     });
     return () => window.cancelAnimationFrame(frame);
   }, [sourceId, sourceKind, fallbackSource, ready, showHistory]);
-  const skill = info.value?.skills.find(item => item.id === skillId);
   if (!ready || !value || !skill) return <>
     <a className="back-link" href={topicUrl(topicId)}>← Topic map</a>
     <PageTitle label="Learn" title="Lesson" />
     {info.error ? <Problem retry={info.retry}>{info.error}</Problem> : lesson.error ? <Problem retry={lesson.retry}>{lesson.error}</Problem> : ready ? <Problem>This skill isn’t on the topic map.</Problem> : <Status>Opening lesson…</Status>}
   </>;
-  const prior = operation.last;
-  const failed = value.turn?.status === 'failed' && !operation.error && !busy;
-  const retry = conflict ? () => window.location.reload() : prior && (prior.kind === 'choice' || connected) ? () => sendTurn(prior) : undefined;
-  const title = <PageTitle label={!started && (placement || (busy && prior?.kind === 'start' && prior.placement)) ? 'Assessment' : 'Lesson'} title={skill.name} />;
+  const failed = value.turn?.status === 'failed' && !error && !busy;
+  const retry = conflict ? () => window.location.reload() : prior && (prior.kind === 'start' ? canStart : connected) ? () => void send(prior) : undefined;
+  const title = <PageTitle label="Lesson" title={skill.name} />;
   const back = <a className="back-link" href={topicUrl(topicId)}>← {info.value?.name || 'Topic map'}</a>;
-  const connect = <ConnectionPrompt back={lessonUrl(thread, source)} text={started
+  const connect = <ConnectionPrompt back={lessonUrl(thread, source, autoStart)} text={started
     ? 'Connect OpenRouter to continue with the tutor. Lesson history and saved reviews are still available.'
-    : placement?.status === 'complete' ? 'Connect OpenRouter to start the lesson.' : 'Connect OpenRouter to generate an assessment or start the lesson.'} />;
+    : 'Connect OpenRouter to start the lesson.'} />;
   const history = showHistory && value.messages.length > 0 && <ol className="plain-list transcript" aria-label="Lesson history" aria-live="polite" aria-relevant="additions">
     {value.messages.map(message => <li key={message.id} id={`message-${message.id}`} tabIndex={-1} className={`message ${message.role}`}>
       <p className="eyebrow">{message.role === 'learner' ? 'You' : 'Tutor'}</p>
@@ -479,19 +661,12 @@ function LessonPage({ thread, source, connected, call, markResume }: { thread: T
   const missing = showHistory && missingSource && <div className="notice" role="status">That source is no longer visible. The rest of the lesson is below.</div>;
   const errors = <>
     {lesson.pollError && <Problem retry={lesson.retryPoll} label="Check progress">{lesson.pollError}</Problem>}
-    {operation.error && <Problem retry={retry} label={conflict ? 'Refresh lesson' : prior?.kind === 'choice' ? 'Retry answer' : 'Retry turn'}>{operation.error}</Problem>}
-    {failed && <Problem retry={started && connected && prior ? () => sendTurn({ ...prior, id: crypto.randomUUID() }) : undefined} label="Retry turn">{value.turn?.error || 'The tutor couldn’t finish this turn.'}</Problem>}
+    {error && <Problem retry={retry} label={conflict ? 'Refresh lesson' : 'Retry turn'}>{error}</Problem>}
+    {failed && <Problem retry={started && connected && prior ? () => void send({ ...prior, id: crypto.randomUUID() }) : undefined} label="Retry turn">{value.turn?.error || 'The tutor couldn’t finish this turn.'}</Problem>}
   </>;
-  function sendTurn(input: TurnInput) {
-    markResume({ topicId, skillId });
-    void operation.send(input);
-  }
-  function start(placement: boolean) {
-    sendTurn({ id: crypto.randomUUID(), kind: 'start', placement });
-  }
   function submitAnswer(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (answer.trim()) sendTurn({ id: crypto.randomUUID(), kind: 'answer', text: answer.trim() });
+    if (answer.trim()) void send({ id: crypto.randomUUID(), kind: 'answer', text: answer.trim() });
   }
   if (!started && sourceId) return <>
     {back}
@@ -502,34 +677,19 @@ function LessonPage({ thread, source, connected, call, markResume }: { thread: T
     <a className="button secondary" href={lessonUrl(thread)}>Open lesson</a>
   </>;
   if (!started) return <>
-    {!placement && !busy && back}
+    {back}
     {title}
-    {question && placement?.status === 'active' ? <section className="assessment" aria-labelledby="assessment-question" aria-busy={busy}>
-      <p className="assessment-progress" id="assessment-progress">Question {placement.number} of {placement.total}</p>
-      <h2 className="assessment-heading" id="assessment-question" aria-describedby="assessment-progress" ref={assessmentHeading} tabIndex={-1}>{question.text}</h2>
-      <ul className="plain-list assessment-options">
-        {question.options.map((text, option) => <li key={option}>
-          <button type="button" className="button secondary" disabled={busy || !!operation.error} onClick={() => sendTurn({ id: crypto.randomUUID(), kind: 'choice', questionId: question.id, option })}>{text}</button>
-        </li>)}
-      </ul>
-      {errors}
-    </section> : busy ? <>
-      <Status>{prior?.kind === 'start' ? prior.placement ? 'Preparing assessment…' : 'Starting lesson…' : 'Getting ready…'}</Status>
-      {errors}
-    </> : placement?.status === 'complete' ? <section className="assessment" aria-labelledby="assessment-result">
-      <h2 className="assessment-heading" id="assessment-result" ref={assessmentHeading} tabIndex={-1}>Assessment complete</h2>
-      <p>{placement.correct} of {placement.total} correct</p>
-      {errors}
-      {!connected ? connect : !operation.error && <button className="button primary" onClick={() => start(false)}>Start lesson</button>}
+    {errors}
+    {passed ? <section className="panel featured">
+      <h2>Passed</h2>
+      <p>You don’t need a lesson for this subskill.</p>
+      <a className="button secondary" href={diagnosticUrl(thread)}>See diagnostic result</a>
     </section> : <>
-      {errors}
-      {!connected ? connect : !operation.error && <section className="assessment" aria-labelledby="placement-heading">
-        <h2 id="placement-heading">Start where you are</h2>
-        <p>Try three multiple-choice questions, or skip straight to the lesson.</p>
-        <div className="actions">
-          <button className="button primary" onClick={() => start(true)}>{failed && prior?.kind === 'start' && prior.placement ? 'Retry assessment' : 'Start assessment'}</button>
-          <button className="text-button" onClick={() => start(false)}>Skip</button>
-        </div>
+      {busy || openDraft || (deferredStart && canStart && !error) ? <Status>{prep === 'pending' ? 'Preparing your lesson…' : 'Starting lesson…'}</Status>
+        : !canStart ? connect : !error && !deferredStart && <section className="panel featured" aria-labelledby="start-lesson-heading">
+        <h2 id="start-lesson-heading">Learn this subskill</h2>
+        {autoStart && prep === 'failed' && <p className="muted">The tutor couldn’t prepare an opening in advance, but can still start your lesson.</p>}
+        <div className="actions"><button type="button" className="button primary" onClick={() => void send({ id: crypto.randomUUID(), kind: 'start' })}>Start lesson</button></div>
       </section>}
     </>}
   </>;
@@ -540,7 +700,7 @@ function LessonPage({ thread, source, connected, call, markResume }: { thread: T
     {history}
     {busy && <Status>The tutor is working…</Status>}
     {errors}
-    {!connected ? connect : !operation.error && <section className="panel reply-panel" aria-labelledby="reply-heading">
+    {!connected ? connect : !error && <section className="panel reply-panel" aria-labelledby="reply-heading">
       <h2 id="reply-heading">Your turn</h2>
       <form className="form-stack" onSubmit={submitAnswer}>
         <label htmlFor="lesson-answer">Your answer or question</label>
@@ -548,7 +708,7 @@ function LessonPage({ thread, source, connected, call, markResume }: { thread: T
         <div className="actions"><button className="button primary" disabled={busy || !answer.trim()}>Send answer</button></div>
       </form>
       <div className="actions help-actions" aria-label="Tutor help">
-        {([['hint', 'Hint'], ['tell', 'Just tell me']] as const).map(([kind, label]) => <button key={kind} type="button" className="button secondary" disabled={busy} onClick={() => sendTurn({ id: crypto.randomUUID(), kind })}>{label}</button>)}
+        {([['hint', 'Hint'], ['tell', 'Just tell me']] as const).map(([kind, label]) => <button key={kind} type="button" className="button secondary" disabled={busy} onClick={() => void send({ id: crypto.randomUUID(), kind })}>{label}</button>)}
       </div>
     </section>}
     {saved}
@@ -697,7 +857,8 @@ function SettingsPage({ connected, call, back, connection, onProvider, signOut }
     <PageTitle label="Study desk" title="Settings" />
     <section className="panel" aria-labelledby="provider-heading">
       <div className="settings-heading"><h2 id="provider-heading">OpenRouter</h2><span className={`badge ${connected ? 'level-independent' : ''}`}>{connected ? 'Connected' : 'Not connected'}</span></div>
-      <p>Authorize Sneakstudy on OpenRouter to use your credits for new lessons. Search and saved reviews work without a connection.</p>
+      <p>Authorize Sneakstudy on OpenRouter to use your credits for diagnostics and lessons. Search and saved reviews work without a connection.</p>
+      <p className="muted">Tutor model: {TUTOR_MODEL.name}</p>
       <div className="actions">
         <button className="button primary" disabled={!!busy} onClick={() => void change(false)}>{busy === 'connect' ? 'Opening OpenRouter…' : connected ? 'Reconnect OpenRouter' : 'Connect OpenRouter'}</button>
         {connected && <button className="button secondary" disabled={!!busy} onClick={() => void change(true)}>{busy === 'remove' ? 'Disconnecting…' : 'Disconnect'}</button>}

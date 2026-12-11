@@ -29,7 +29,19 @@ function sign({ address = email, aud = audience, iss = issuer, expires = '1h' } 
 const allowedJWT = await sign();
 const rejectedJWT = await sign({ address: 'other@example.com' });
 const providerKey = `sk-or-v1-${'c'.repeat(64)}`;
-const model = 'openai/gpt-4.1-mini';
+const model = 'google/gemini-4-neon';
+const diagnostics = {
+  'Virtual memory': [
+    { question: 'Which resource does virtual memory give each process a private view of?', options: ['Address space', 'CPU time slice', 'Disk queue', 'Network port'], correct: 0 },
+    { question: 'What translates a virtual page number into a physical frame?', options: ['A run queue', 'A page table', 'A stack frame', 'A file handle'], correct: 1 },
+    { question: 'What happens when a process writes to a still-shared copy-on-write page?', options: ['The parent is restarted', 'Both mappings immediately change', 'The writer gets a private page', 'The write accesses the filesystem'], correct: 2 },
+  ],
+  Scheduling: [
+    { question: 'Which queue holds runnable processes?', options: ['Run queue', 'Disk queue', 'Interrupt queue', 'Page table'], correct: 0 },
+    { question: 'What makes round-robin preempt a running task?', options: ['A finished time slice', 'A cold cache', 'A short file', 'An empty disk'], correct: 0 },
+    { question: 'What can happen when high-priority tasks always arrive before lower-priority ones?', options: ['Starvation', 'A memory leak', 'A page fault', 'A stack overflow'], correct: 0 },
+  ],
+};
 
 async function openPilot(t, outboundService, configured = true) {
   const worker = new Miniflare({
@@ -94,17 +106,17 @@ function browser(worker, jwt = allowedJWT) {
   };
 }
 
-async function completed(client, path, field, snapshot) {
+async function completed(client, path, field, snapshot, status = 'done') {
   const deadline = Date.now() + 6000;
   while (snapshot[field]?.status === 'pending' && Date.now() < deadline) {
     await delay(40);
     snapshot = await client.request(path);
   }
-  assert.equal(snapshot[field]?.status, 'done', JSON.stringify(snapshot));
+  assert.equal(snapshot[field]?.status, status, JSON.stringify(snapshot));
   return snapshot;
 }
 
-function openRouter(responses, exchange = () => Response.json({ key: providerKey })) {
+function openRouter(respond = () => undefined, exchange = () => Response.json({ key: providerKey })) {
   return async (request) => {
     const url = new URL(request.url);
     assert.equal(url.origin, 'https://openrouter.ai');
@@ -118,12 +130,26 @@ function openRouter(responses, exchange = () => Response.json({ key: providerKey
     const body = await request.json();
     assert.equal(body.model, model);
     assert.equal(body.stream, true);
-    const next = responses.shift();
+    assert.equal(body.response_format, undefined);
+    const user = body.messages.findLast(({ role }) => role === 'user');
+    const text = typeof user?.content === 'string' ? user.content : user?.content.map(({ text }) => text).join('');
+    const payload = JSON.parse(text);
+    const expectedTool = payload.action ? 'publish_tutor_turn' : payload.questions ? 'publish_lesson_draft'
+      : payload.skill ? 'publish_diagnostic' : 'publish_skill_map';
+    assert.deepEqual(body.tools.map(({ function: { name } }) => name), [expectedTool]);
+    const next = await respond(payload);
     assert.ok(next, 'unexpected provider call');
     const chunk = { id: 'chatcmpl-local', object: 'chat.completion.chunk', created: 1, model };
+    const proseOnly = typeof next === 'string';
+    const delta = proseOnly ? { role: 'assistant', content: next } : {
+      role: 'assistant',
+      tool_calls: [{ index: 0, id: 'call_' + crypto.randomUUID().replaceAll('-', ''), type: 'function',
+        function: { name: expectedTool, arguments: JSON.stringify(next) } }],
+    };
     const frames = [
-      { ...chunk, choices: [{ index: 0, delta: { role: 'assistant', content: JSON.stringify(next) }, finish_reason: null }] },
-      { ...chunk, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 30, completion_tokens: 15, total_tokens: 45 } },
+      { ...chunk, choices: [{ index: 0, delta, finish_reason: null }] },
+      { ...chunk, choices: [{ index: 0, delta: {}, finish_reason: proseOnly ? 'stop' : 'tool_calls' }],
+        usage: { prompt_tokens: 30, completion_tokens: 15, total_tokens: 45 } },
     ];
     return new Response(`${frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join('')}data: [DONE]\n\n`, {
       headers: { 'content-type': 'text/event-stream' },
@@ -177,7 +203,7 @@ async function connectFixture(client) {
 test('OpenRouter exchanges only a matching PKCE callback and rejects replays and cancelled connections', async (t) => {
   let auth;
   let calls = 0;
-  const worker = await openPilot(t, openRouter([], (body) => {
+  const worker = await openPilot(t, openRouter(undefined, (body) => {
     calls++;
     assert.equal(body.code_challenge_method, 'S256');
     assert.match(body.code_verifier, /^[A-Za-z0-9_-]{43,128}$/);
@@ -189,7 +215,8 @@ test('OpenRouter exchanges only a matching PKCE callback and rejects replays and
   }));
   const client = browser(worker);
   await client.request('/provider/authorize', { method: 'POST', body: { back: 'https://other.example' }, status: 400 });
-  auth = await beginOAuth(client, '#/topics');
+  const back = `#/topics/${crypto.randomUUID()}/skills/${crypto.randomUUID()}/diagnostic`;
+  auth = await beginOAuth(client, back);
   assert.equal(`${auth.origin}${auth.pathname}`, 'https://openrouter.ai/auth');
   assert.equal(auth.searchParams.get('code_challenge_method'), 'S256');
   assert.equal(new URL(auth.searchParams.get('callback_url')).pathname, '/api/provider/callback');
@@ -200,7 +227,7 @@ test('OpenRouter exchanges only a matching PKCE callback and rejects replays and
   assert.equal(calls, 0);
   const connected = await client.request(valid, { status: 303 });
   assert.match(connected.redirect, /connection=connected/);
-  assert.match(connected.redirect, /back=%23%2Ftopics/);
+  assert.equal(new URLSearchParams(connected.redirect.split('?')[1]).get('back'), back);
   assert.equal(connected.redirect.includes(providerKey), false);
   assert.equal((await client.request('/home')).connected, true);
   assert.match((await client.request(valid, { status: 303, headers: { cookie } })).redirect, /connection=failed/);
@@ -217,7 +244,7 @@ test('OpenRouter exchanges only a matching PKCE callback and rejects replays and
 test('disconnect wins against an in-flight OpenRouter callback', async (t) => {
   const sent = Promise.withResolvers();
   const release = Promise.withResolvers();
-  const worker = await openPilot(t, openRouter([], async () => {
+  const worker = await openPilot(t, openRouter(undefined, async () => {
     sent.resolve();
     await release.promise;
     return Response.json({ key: providerKey });
@@ -235,77 +262,110 @@ test('disconnect wins against an in-flight OpenRouter callback', async (t) => {
   assert.equal((await client.request('/home')).connected, false);
 });
 
-test('topic creation starts its map without a view and placement advances through saved choices', async (t) => {
-  const questions = [
-    { question: 'Which resource does virtual memory give each process a private view of?', options: ['Address space', 'CPU time slice', 'Disk queue', 'Network port'], correct: 0 },
-    { question: 'What translates a virtual page number into a physical frame?', options: ['A run queue', 'A page table', 'A stack frame', 'A file handle'], correct: 1 },
-    { question: 'What happens when a process writes to a still-shared copy-on-write page?', options: ['The parent is restarted', 'Both mappings immediately change', 'The writer gets a private page', 'The write accesses the filesystem'], correct: 2 },
+test('maps eagerly queue diagnostics, passing clears a skill, and a miss opens its warmed lesson', async (t) => {
+  const draftStarted = Promise.withResolvers();
+  const releaseDraft = Promise.withResolvers();
+  const diagnosticsStarted = Promise.withResolvers();
+  const quizCalls = new Set();
+  const draftCalls = new Map();
+  let directStarts = 0;
+  const openings = [
+    { text: 'Each process gets its own view of addresses.', question: 'Can two processes use the same virtual address?' },
+    { text: 'A page table maps virtual page numbers to physical frames.', question: 'Which part of a virtual address selects the page-table entry?' },
+    { text: 'Copy-on-write delays copying until the first write.', question: 'Who keeps the old page after the child writes?' },
   ];
-  const replies = [
-    { skills: ['Virtual memory', 'Scheduling'] },
-    { questions },
-    { text: 'Ready to put virtual memory into practice?', question: 'Why can two processes use the same virtual address?', assessment: null, card: null },
-  ];
-  const planStarted = Promise.withResolvers();
-  const upstream = openRouter(replies);
-  let modelCalls = 0;
-  const worker = await openPilot(t, (request) => {
-    if (new URL(request.url).pathname === '/api/v1/chat/completions' && ++modelCalls === 1) planStarted.resolve();
-    return upstream(request);
-  });
+  const worker = await openPilot(t, openRouter(async ({ skill, questions, action }) => {
+    if (!skill) return { skills: Object.keys(diagnostics) };
+    if (action) {
+      directStarts++;
+      return { text: '', question: 'What is virtual memory?', assessment: null, card: null };
+    }
+    if (questions) {
+      draftCalls.set(skill, (draftCalls.get(skill) ?? 0) + 1);
+      if (skill === 'Virtual memory') {
+        draftStarted.resolve();
+        await releaseDraft.promise;
+      }
+      return { openings };
+    }
+    quizCalls.add(skill);
+    if (quizCalls.size === 2) diagnosticsStarted.resolve();
+    return { questions: diagnostics[skill] };
+  }));
   const client = browser(worker);
   await connectFixture(client);
   const create = { id: crypto.randomUUID(), name: 'Operating systems' };
   const topic = await client.request('/topics', { method: 'POST', body: create, status: 201 });
-  await Promise.race([planStarted.promise, delay(4000, undefined, { ref: false }).then(() => assert.fail('Topic generation did not start until opening the topic'))]);
-  assert.deepEqual(await client.request('/topics', { method: 'POST', body: create, status: 201 }), topic);
-  await client.request('/topics', { method: 'POST', body: { ...create, name: 'Probability' }, status: 409 });
-  assert.deepEqual((await client.request('/home')).topics, [topic]);
-  const topicPath = `/topics/${topic.id}`;
-  const plan = await completed(client, topicPath, 'plan', await client.request(topicPath));
-  assert.deepEqual(plan.skills.map((skill) => skill.name), ['Virtual memory', 'Scheduling']);
-  const lessonPath = `${topicPath}/skills/${plan.skills[0].id}`;
-  const start = { id: crypto.randomUUID(), kind: 'start', placement: true };
-  const first = (await completed(client, lessonPath, 'turn', await client.request(lessonPath, { method: 'POST', body: start }))).placement;
-  assert.equal(first.status, 'active');
-  assert.equal(first.number, 1);
-  assert.equal(first.total, 3);
-  assert.equal(first.question.options.length, 4);
-  assert.equal('correct' in first.question, false);
-  assert.equal('correct' in first, false);
-  for (const input of [{ kind: 'answer', text: 'Test' }, { kind: 'hint' }, { kind: 'tell' }]) {
-    await client.request(lessonPath, { method: 'POST', body: { id: crypto.randomUUID(), ...input }, status: 409 });
-  }
-  for (const kind of ['easier', 'harder']) {
-    await client.request(lessonPath, { method: 'POST', body: { id: crypto.randomUUID(), kind }, status: 400 });
-  }
+  try {
+    await Promise.race([diagnosticsStarted.promise, delay(6000, undefined, { ref: false }).then(() => assert.fail('Diagnostics were not requested until opening a view'))]);
+    assert.deepEqual(await client.request('/topics', { method: 'POST', body: create, status: 201 }), topic);
+    await client.request('/topics', { method: 'POST', body: { ...create, name: 'Probability' }, status: 409 });
+    assert.deepEqual((await client.request('/home')).topics, [topic]);
+    const topicPath = `/topics/${topic.id}`;
+    const plan = await completed(client, topicPath, 'plan', await client.request(topicPath));
+    const [memory, scheduling] = plan.skills;
+    assert.equal(memory.name, 'Virtual memory');
+    assert.equal(scheduling.name, 'Scheduling');
+    const lesson = `${topicPath}/skills/${memory.id}`;
+    const diagnostic = `${lesson}/diagnostic`;
+    const first = (await completed(client, diagnostic, 'generation', await client.request(diagnostic))).progress;
+    assert.equal(first.status, 'active');
+    assert.equal(first.number, 1);
+    assert.equal(first.total, 3);
+    assert.equal(first.question.options.length, 4);
+    assert.equal('correct' in first.question, false);
+    await client.request(diagnostic, { method: 'POST', body: { id: crypto.randomUUID(), kind: 'hint' }, status: 400 });
+    await client.request(lesson, { method: 'POST', body: { id: crypto.randomUUID(), kind: 'easier' }, status: 400 });
+    const choose = (question, label) => {
+      const option = question.options.indexOf(label);
+      assert.ok(option >= 0, `Missing choice: ${label}`);
+      return { id: crypto.randomUUID(), kind: 'choice', questionId: question.id, option };
+    };
+    const answer = choose(first.question, 'Address space');
+    const second = (await client.request(diagnostic, { method: 'POST', body: answer })).progress;
+    await Promise.race([draftStarted.promise, delay(5000, undefined, { ref: false }).then(() => assert.fail('The first answer did not start lesson preparation'))]);
+    assert.equal(second.number, 2);
+    assert.deepEqual((await client.request(diagnostic)).progress, second);
+    assert.deepEqual((await client.request(diagnostic, { method: 'POST', body: answer })).progress, second);
+    await client.request(diagnostic, { method: 'POST', body: { ...answer, id: crypto.randomUUID() }, status: 409 });
+    const third = (await client.request(diagnostic, { method: 'POST', body: choose(second.question, 'A run queue') })).progress;
+    assert.equal(third.number, 3);
+    const result = await client.request(diagnostic, { method: 'POST', body: choose(third.question, 'The writer gets a private page') });
+    assert.deepEqual(result.progress, { status: 'complete', correct: 2, total: 3, passed: false });
+    const start = { id: crypto.randomUUID(), kind: 'start' };
+    const waiting = await client.request(lesson, { method: 'POST', body: start });
+    assert.equal(waiting.preparation?.status, 'pending');
+    assert.equal(waiting.started, false);
+    assert.deepEqual(waiting.messages, []);
+    releaseDraft.resolve();
+    await completed(client, lesson, 'preparation', await client.request(lesson));
+    await worker.unsafeEvictDurableObject('sneakstudy-test', 'Learner', { name: 'camden' });
+    const practice = await client.request(lesson, { method: 'POST', body: start });
+    assert.equal(practice.started, true);
+    assert.match(practice.messages.at(-1).text, /Which part of a virtual address selects the page-table entry/);
+    assert.deepEqual((await client.request(lesson, { method: 'POST', body: start })).messages, practice.messages);
+    assert.equal(draftCalls.get('Virtual memory'), 1);
+    assert.equal(directStarts, 0, 'Opening the prepared lesson did not need another model call');
 
-  const choice = (question, label) => {
-    const option = question.options.indexOf(label);
-    assert.ok(option >= 0, `Missing choice: ${label}`);
-    return { id: crypto.randomUUID(), kind: 'choice', questionId: question.id, option };
-  };
-  await client.request('/provider', { method: 'DELETE' });
-  const answer = choice(first.question, 'Address space');
-  const next = (await client.request(lessonPath, { method: 'POST', body: answer })).placement;
-  assert.equal(next.number, 2);
-  await worker.unsafeEvictDurableObject('sneakstudy-test', 'Learner', { name: 'camden' });
-  assert.deepEqual((await client.request(lessonPath)).placement, next);
-  assert.deepEqual((await client.request(lessonPath, { method: 'POST', body: answer })).placement, next);
-  await client.request(lessonPath, { method: 'POST', body: { ...answer, id: crypto.randomUUID() }, status: 409 });
-  const last = (await client.request(lessonPath, { method: 'POST', body: choice(next.question, 'A run queue') })).placement;
-  assert.equal(last.number, 3);
-  const summary = await client.request(lessonPath, { method: 'POST', body: choice(last.question, 'The writer gets a private page') });
-  assert.deepEqual(summary.placement, { status: 'complete', correct: 2, total: 3 });
-  assert.equal(summary.started, false);
-  assert.equal(modelCalls, 2, 'Choices do not wait for a tutor turn');
-  assert.equal((await client.request(topicPath)).skills[0].level, 'Unassessed');
-  await connectFixture(client);
-  const practiceStart = { id: crypto.randomUUID(), kind: 'start', placement: false };
-  const practice = await completed(client, lessonPath, 'turn', await client.request(lessonPath, { method: 'POST', body: practiceStart }));
-  assert.equal(practice.started, true);
-  assert.equal(practice.placement, null);
-  assert.equal(practice.messages.at(-1).text, 'Why can two processes use the same virtual address?');
+    const passedLesson = `${topicPath}/skills/${scheduling.id}`;
+    const passPath = `${passedLesson}/diagnostic`;
+    let check = await completed(client, passPath, 'generation', await client.request(passPath));
+    await client.request('/provider', { method: 'DELETE' });
+    for (const item of diagnostics.Scheduling) {
+      check = await client.request(passPath, { method: 'POST', body: choose(check.progress.question, item.options[item.correct]) });
+    }
+    assert.deepEqual(check.progress, { status: 'complete', correct: 3, total: 3, passed: true });
+    await worker.unsafeEvictDurableObject('sneakstudy-test', 'Learner', { name: 'camden' });
+    assert.deepEqual((await client.request(passPath)).progress, check.progress);
+    const skills = (await client.request(topicPath)).skills;
+    assert.equal(skills[1].diagnostic, 'passed');
+    assert.equal(skills[1].level, 'Unassessed', 'Recognition is not independent recall');
+    assert.equal(skills[1].started, false);
+    assert.deepEqual((await client.request(passedLesson)).messages, []);
+    await client.request(passedLesson, { method: 'POST', body: { id: crypto.randomUUID(), kind: 'start' }, status: 409 });
+  } finally {
+    releaseDraft.resolve();
+  }
 });
 
 test('learn, find the original explanation, and review after disconnecting the model', async (t) => {
@@ -313,8 +373,7 @@ test('learn, find the original explanation, and review after disconnecting the m
   const learnerAnswer = 'The write traps so the child can use a private copy of the page.';
   const secondAnswer = 'The parent keeps the old bytes because the child writes its new page.';
   const responses = [
-    { skills: ['Virtual memory', 'Scheduling'] },
-    { text: '', question: 'What happens on a write to a copy-on-write page?', assessment: null, card: null },
+    { text: 'Ready to put virtual memory into practice?', question: 'What happens on a write to a copy-on-write page?', assessment: null, card: null },
     {
       text: reply, question: 'What does the parent process see after the write?',
       assessment: { grade: 'demonstrated', quote: learnerAnswer },
@@ -327,7 +386,12 @@ test('learn, find the original explanation, and review after disconnecting the m
       card: { prompt: 'What does the parent see after a child writes to a copy-on-write page?', answer: 'The parent sees the old bytes.' },
     },
   ];
-  const worker = await openPilot(t, openRouter(responses));
+  const worker = await openPilot(t, openRouter(({ skill, action }) => {
+    if (!skill) return { skills: Object.keys(diagnostics) };
+    if (!action) return { questions: diagnostics[skill] };
+    if (action === 'tell') return JSON.stringify({ text: 'Do not accept JSON in assistant text.', question: null, assessment: null, card: null });
+    return responses.shift();
+  }));
   const client = browser(worker);
   const outsider = browser(worker, rejectedJWT);
   await connectFixture(client);
@@ -338,8 +402,11 @@ test('learn, find the original explanation, and review after disconnecting the m
   const skill = plan.skills[0];
   const lessonPath = `${topicPath}/skills/${skill.id}`;
   const turn = async (body) => completed(client, lessonPath, 'turn', await client.request(lessonPath, { method: 'POST', body }));
-  const start = await turn({ id: crypto.randomUUID(), kind: 'start', placement: false });
-  assert.match(start.messages.at(-1).text, /write to a copy-on-write page\?/);
+  const start = await turn({ id: crypto.randomUUID(), kind: 'start' });
+  assert.equal(start.messages.at(-1).text, 'What happens on a write to a copy-on-write page?');
+  const noArtifact = await client.request(lessonPath, { method: 'POST', body: { id: crypto.randomUUID(), kind: 'tell' } });
+  const failed = await completed(client, lessonPath, 'turn', noArtifact, 'failed');
+  assert.deepEqual(failed.messages, start.messages, 'Plain model text must not be published or reuse the previous turn');
 
   const answer = { id: crypto.randomUUID(), kind: 'answer', text: learnerAnswer };
   const learned = await turn(answer);

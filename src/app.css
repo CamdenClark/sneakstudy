@@ -113,9 +113,9 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: .86; }
 .ordinal { color: var(--muted); font: .75rem/1.5 var(--mono); }
 .recommended { font-size: .825rem; }
 .badge { width: fit-content; display: inline-block; padding: .22rem .42rem; border: 1px solid var(--line); border-radius: .25rem; color: var(--muted); font: .72rem/1.35 var(--mono); }
-.skills-list .badge { grid-column: 2; }
+.skill-badges { grid-column: 2; display: flex; flex-wrap: wrap; gap: .3rem; }
 .badge.level-practiced, .badge.level-independent { background: var(--tint); color: var(--accent); }
-.badge.level-independent { border-color: var(--accent); }
+.badge.level-independent, .badge.diagnostic-passed { border-color: var(--accent); color: var(--accent); }
 
 .transcript { display: grid; gap: .7rem; margin-bottom: .85rem; }
 .message { padding: .82rem 1rem; border: 1px solid var(--line); border-radius: .35rem; background: var(--surface); }
@@ -127,12 +127,13 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: .86; }
 .reply-panel .help-actions { margin-top: 1rem; padding-top: .8rem; border-top: 1px solid var(--line); }
 .saved-panel { margin-top: .85rem; }
 
-.assessment { max-width: 38rem; }
-.assessment > h2 + p, .assessment > .actions, .assessment > .notice, .assessment > .button { margin-top: .75rem; }
-.assessment-progress { margin-bottom: .45rem; color: var(--muted); font-size: .875rem; }
-.assessment-heading:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
-.assessment-options { display: grid; gap: .45rem; margin-block: 1rem; }
-.assessment-options .button { width: 100%; justify-content: flex-start; color: var(--ink); font-weight: 500; text-align: left; overflow-wrap: anywhere; }
+.diagnostic { max-width: 38rem; }
+.diagnostic:not(.panel) > .notice { margin-top: .75rem; }
+.diagnostic-progress { margin-bottom: .45rem; color: var(--muted); font-size: .875rem; }
+.diagnostic h2:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+.diagnostic-options { display: grid; gap: .45rem; margin-block: 1rem; }
+.diagnostic-options .button { width: 100%; justify-content: flex-start; color: var(--ink); font-weight: 500; text-align: left; overflow-wrap: anywhere; }
+.diagnostic-skip { display: inline-flex; align-items: center; min-height: 2.75rem; color: var(--muted); font-size: .875rem; }
 
 .review-card .question { margin-block: .58rem .75rem; font-size: clamp(1.75rem, 5vw, 2.6rem); line-height: 1.16; }
 .review-card .question:focus, .review-card ~ .panel > h2:focus { outline: none; }
@@ -153,6 +154,6 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: .86; }
   .field-row { grid-template-columns: minmax(0, 1fr) auto; align-items: start; }
   .today-grid { grid-template-columns: minmax(0, 1.18fr) minmax(0, 1fr); }
   .skills-list > li { grid-template-columns: auto minmax(0, 1fr) auto; }
-  .skills-list .badge { grid-column: auto; }
+  .skill-badges { grid-column: auto; justify-content: end; }
   .rating-actions { max-width: 24rem; gap: .5rem; }
 }

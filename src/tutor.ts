@@ -1,30 +1,26 @@
 import type { DurableObject } from 'cloudflare:workers';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
-import type { Model } from '@earendil-works/pi-ai';
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
 import { createModels, createProvider } from '@earendil-works/pi-ai/models';
 import { createRegistry, Harness, type ConversationId, type Storage } from '@earendil-works/pi-durable';
 import { PiHarness } from 'agents/harness/pi';
 import { Lifecycle, LifecycleCapability, type LifecycleJobContext } from 'agents/lifecycle';
-import type { Job, Lesson, Message, PlacementAssessment, Skill, SkillLevel, Topic, TopicDetail, TurnInput } from './shared';
+import { TUTOR_MODEL } from './model';
+import type { Diagnostic, DiagnosticInput, DiagnosticProgress, Job, Lesson, Message, Skill, SkillLevel, Topic, TopicDetail, TurnInput } from './shared';
+import { DIAGNOSTIC_OPTIONS, DIAGNOSTIC_QUESTIONS, tutorArtifacts, tutorOutput, tutorTools,
+  type DiagnosticQuestion, type Reply,
+} from './tutor-artifacts';
 import {
-  LESSON_INSTRUCTIONS, PLACEMENT_INSTRUCTIONS, PLACEMENT_OPTIONS, PLACEMENT_QUESTIONS, PLANNING_INSTRUCTIONS,
-  lessonPrompt, normalize, parsePlacement, parsePlan, parseReply, type PlacementQuestion, type Reply, type TeachingTurn,
+  DIAGNOSTIC_INSTRUCTIONS, LESSON_INSTRUCTIONS, PLANNING_INSTRUCTIONS, PREPARATION_INSTRUCTIONS,
+  lessonPrompt, normalize, validateDiagnostic, validateOpenings, validatePlan, validateReply, type Concept,
 } from './tutor-prompts';
 
-// The OpenRouter and Pi 1.9 catalogs list this model on the Chat Completions API.
-// Sneakstudy uses only text and caps generation and the active context for these short lessons.
-const MODEL: Model<'openai-completions'> = {
-  provider: 'openrouter', id: 'openai/gpt-4.1-mini', name: 'GPT-4.1 Mini',
-  api: 'openai-completions', baseUrl: 'https://openrouter.ai/api/v1',
-  reasoning: false, input: ['text'], contextWindow: 32_768, maxTokens: 1400,
-  cost: { input: 0.4, output: 1.6, cacheRead: 0.1, cacheWrite: 0 },
-};
 const UUID = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i;
 const JOB_PREFIX = 'sneakstudy-tutor:';
 const PROVIDER_FAILURE = 'The tutor couldn’t finish. Check your OpenRouter credits or reconnect in Settings, then try again.';
 const RESPONSE_FAILURE = 'The tutor’s reply wasn’t usable. Please try again.';
 const JOB_FAILURE = 'The tutor couldn’t finish. Please try again.';
+const THINKING_LEVEL = 'minimal';
 
 type SavedCard = Lesson['saved'][number];
 
@@ -44,7 +40,7 @@ export class TutorError extends Error {
 // SQLite's cursor type requires an implicit index signature, which interfaces do not have.
 type Row<T> = { [K in keyof T]: T[K] };
 type TopicRow = Row<Topic> & { session: string | null };
-type SkillRow = Row<Skill> & {
+type SkillRow = Row<Pick<Skill, 'id' | 'name' | 'level'>> & {
   session: string | null;
   question: string | null;
   question_id: string | null;
@@ -52,18 +48,26 @@ type SkillRow = Row<Skill> & {
   placement_left: number;
   started: number;
 };
+type Lane = 'plan' | 'diagnostic' | 'choice' | 'preparation' | 'lesson';
 type Operation = {
   id: string;
   topic_id: string;
   skill_id: string | null;
+  lane: Lane;
   input: string | null;
   status: Job['status'];
   error: string | null;
 };
 type NewOperation = Omit<Operation, 'status' | 'error'>;
-type Choice = Extract<TurnInput, { kind: 'choice' }>;
-type SavedQuestion = PlacementQuestion & { id: string };
+type Choice = Extract<DiagnosticInput, { kind: 'choice' }>;
+type SavedQuestion = DiagnosticQuestion & { id: string };
 type PlacementRow = { answered: number; correct: number; questions: string };
+
+const STARTED = 's.placement_left = 0 AND EXISTS (SELECT 1 FROM tutor_messages WHERE skill_id = s.id)';
+
+function concept({ question, options, correct }: SavedQuestion): Concept {
+  return { question, answer: options[correct] };
+}
 
 function job(operation: Operation | undefined): Job | null {
   if (!operation) return null;
@@ -87,13 +91,7 @@ function cleanTurn(input: TurnInput): TurnInput {
   const id = operationId(input?.id);
   switch (input.kind) {
     case 'start':
-      if (typeof input.placement !== 'boolean') throw new TutorError(400, 'Choose whether to use placement.');
-      return { id, kind: 'start', placement: input.placement };
-    case 'choice':
-      if (!Number.isInteger(input.option) || input.option < 0 || input.option >= PLACEMENT_OPTIONS) {
-        throw new TutorError(400, 'Choose one of the available options.');
-      }
-      return { id, kind: 'choice', questionId: operationId(input.questionId), option: input.option };
+      return { id, kind: 'start' };
     case 'answer':
       return { id, kind: 'answer', text: textInput(input.text, 'Answer', 4000) };
     case 'hint':
@@ -104,8 +102,14 @@ function cleanTurn(input: TurnInput): TurnInput {
   }
 }
 
-function isTeachingTurn(input: TurnInput): input is TeachingTurn {
-  return input.kind === 'start' || input.kind === 'answer' || input.kind === 'hint' || input.kind === 'tell';
+function cleanDiagnostic(input: DiagnosticInput): DiagnosticInput {
+  const id = operationId(input?.id);
+  if (input.kind === 'prepare') return { id, kind: 'prepare' };
+  if (input.kind !== 'choice') throw new TutorError(400, 'Unrecognized diagnostic action.');
+  if (!Number.isInteger(input.option) || input.option < 0 || input.option >= DIAGNOSTIC_OPTIONS) {
+    throw new TutorError(400, 'Choose one of the available options.');
+  }
+  return { id, kind: 'choice', questionId: operationId(input.questionId), option: input.option };
 }
 
 function learnerMessage(input: TurnInput): Message | undefined {
@@ -116,8 +120,17 @@ class TutorJobs extends LifecycleCapability {
   constructor(
     private readonly advance: (id: string) => Promise<boolean>,
     private readonly fail: (id: string, message: string) => void,
+    private readonly pending: () => string[],
   ) {
     super('sneakstudy-tutor');
+  }
+
+  async onStart(): Promise<void> {
+    await this.ensureAll(this.pending());
+  }
+
+  async ensureAll(ids: string[]): Promise<void> {
+    await Promise.all(ids.map(id => this.ensure(id)));
   }
 
   async ensure(id: string): Promise<void> {
@@ -167,11 +180,11 @@ export class Tutor<Env extends object = object> {
         id TEXT NOT NULL UNIQUE,
         topic_id TEXT NOT NULL REFERENCES tutor_topics(id),
         skill_id TEXT REFERENCES tutor_skills(id),
+        lane TEXT NOT NULL,
         input TEXT,
         status TEXT NOT NULL DEFAULT 'pending',
         error TEXT
       );
-      CREATE INDEX IF NOT EXISTS tutor_operations_scope ON tutor_operations(topic_id, skill_id, seq DESC);
       CREATE TABLE IF NOT EXISTS tutor_placements (
         skill_id TEXT PRIMARY KEY REFERENCES tutor_skills(id),
         operation_id TEXT NOT NULL REFERENCES tutor_operations(id),
@@ -186,6 +199,11 @@ export class Tutor<Env extends object = object> {
         skill_id TEXT NOT NULL REFERENCES tutor_skills(id),
         role TEXT NOT NULL,
         text TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS tutor_preparations (
+        operation_id TEXT PRIMARY KEY REFERENCES tutor_operations(id),
+        session TEXT NOT NULL,
+        published_message_id TEXT REFERENCES tutor_messages(id)
       );
       CREATE INDEX IF NOT EXISTS tutor_messages_skill ON tutor_messages(skill_id, seq);
       CREATE TABLE IF NOT EXISTS tutor_saved (
@@ -208,15 +226,33 @@ export class Tutor<Env extends object = object> {
       CREATE INDEX IF NOT EXISTS tutor_evidence_independent ON tutor_evidence(skill_id, check_key)
         WHERE grade = 'demonstrated' AND assisted = 0;
     `);
+    // Preserve old quizzes, choices and teaching turns, including jobs already queued.
+    if (!storage.sql.exec<{ name: string }>('PRAGMA table_info(tutor_operations)').toArray().some(column => column.name === 'lane')) {
+      storage.transactionSync(() => {
+        storage.sql.exec(`ALTER TABLE tutor_operations ADD COLUMN lane TEXT NOT NULL DEFAULT 'lesson';
+          UPDATE tutor_operations SET lane = CASE
+            WHEN skill_id IS NULL THEN 'plan'
+            WHEN json_extract(input, '$.kind') = 'choice' THEN 'choice'
+            WHEN EXISTS (SELECT 1 FROM tutor_placements WHERE operation_id = tutor_operations.id)
+              OR (json_extract(input, '$.kind') = 'start' AND json_extract(input, '$.placement') = 1) THEN 'diagnostic'
+            ELSE 'lesson'
+          END;
+          DROP INDEX IF EXISTS tutor_operations_scope;`);
+      });
+    }
+    storage.sql.exec(`
+      CREATE INDEX IF NOT EXISTS tutor_operations_lane ON tutor_operations(topic_id, skill_id, lane, seq DESC);
+      CREATE INDEX IF NOT EXISTS tutor_operations_pending ON tutor_operations(seq) WHERE status = 'pending';
+    `);
 
     this.pi = new PiHarness({
-      defaults: { model: MODEL },
+      defaults: { model: TUTOR_MODEL, thinkingLevel: THINKING_LEVEL },
       harness: async ({ storage: piStore, context, instrument }) => {
         const models = createModels();
         models.setProvider(createProvider({
-          id: MODEL.provider,
-          baseUrl: MODEL.baseUrl,
-          models: [MODEL],
+          id: TUTOR_MODEL.provider,
+          baseUrl: TUTOR_MODEL.baseUrl,
+          models: [TUTOR_MODEL],
           api: openAICompletionsApi(),
           auth: { apiKey: {
             name: 'OpenRouter API key',
@@ -226,9 +262,11 @@ export class Tutor<Env extends object = object> {
             },
           } },
         }));
+        const registry = createRegistry();
+        registry.install(tutorArtifacts);
         const pi = await Harness.open(piStore, instrument({
           models,
-          registry: createRegistry(),
+          registry,
           settings: {
             retry: { maxRetries: 1 },
             stream: { timeoutMs: 20_000, maxRetries: 0, cacheRetention: 'none' },
@@ -239,7 +277,7 @@ export class Tutor<Env extends object = object> {
         return pi;
       },
     });
-    this.jobs = new TutorJobs(id => this.advance(id), (id, message) => this.fail(id, message));
+    this.jobs = new TutorJobs(id => this.advance(id), (id, message) => this.fail(id, message), () => this.pendingOperations());
     this.lifecycle = Lifecycle.install(host).use(this.pi).use(this.jobs);
   }
 
@@ -249,46 +287,71 @@ export class Tutor<Env extends object = object> {
 
   async createTopic(name: string, id: string): Promise<Topic> {
     const topic = { id: operationId(id), name: textInput(name, 'Topic name', 120) };
-    await this.admit({ id: topic.id, topic_id: topic.id, skill_id: null, input: JSON.stringify({ name: topic.name }) }, topic);
+    await this.admit({ id: topic.id, topic_id: topic.id, skill_id: null, lane: 'plan', input: JSON.stringify({ name: topic.name }) }, topic);
     return topic;
   }
 
   async getTopic(topicId: string): Promise<TopicDetail> {
     const topic = this.topic(topicId);
-    await this.recover(this.latest(topicId, null));
+    await this.recover(this.latest(topicId, null, 'plan'));
     return this.topicDetail(topic);
   }
 
   async plan(topicId: string, id: string): Promise<TopicDetail> {
     const topic = this.topic(topicId);
-    await this.admit({ id: operationId(id), topic_id: topicId, skill_id: null, input: null });
+    await this.admit({ id: operationId(id), topic_id: topicId, skill_id: null, lane: 'plan', input: null });
     return this.topicDetail(topic);
   }
 
   async getLesson(topicId: string, skillId: string): Promise<Lesson> {
     this.skill(topicId, skillId);
-    await this.recover(this.latest(topicId, skillId));
+    await Promise.all([
+      this.recover(this.latest(topicId, skillId, 'lesson')),
+      this.recover(this.latest(topicId, skillId, 'preparation')),
+    ]);
     return this.lesson(topicId, skillId);
   }
 
   async turn(topicId: string, skillId: string, input: TurnInput): Promise<Lesson> {
     this.skill(topicId, skillId);
     const turn = cleanTurn(input);
-    const operation = { id: turn.id, topic_id: topicId, skill_id: skillId, input: JSON.stringify(turn) };
-    if (turn.kind === 'choice') this.gradeChoice(operation, skillId, turn);
-    else await this.admit(operation);
+    await this.admit({ id: turn.id, topic_id: topicId, skill_id: skillId, lane: 'lesson', input: JSON.stringify(turn) });
     return this.lesson(topicId, skillId);
+  }
+
+  async getDiagnostic(topicId: string, skillId: string): Promise<Diagnostic> {
+    this.skill(topicId, skillId);
+    await this.recover(this.latest(topicId, skillId, 'diagnostic'));
+    return this.diagnosticView(topicId, skillId);
+  }
+
+  async diagnostic(topicId: string, skillId: string, input: DiagnosticInput): Promise<Diagnostic> {
+    const skill = this.skill(topicId, skillId);
+    const action = cleanDiagnostic(input);
+    const operation = {
+      id: action.id, topic_id: topicId, skill_id: skillId, input: JSON.stringify(action),
+    };
+    if (action.kind === 'choice') {
+      await this.recover(this.gradeChoice({ ...operation, lane: 'choice' }, skill, action));
+    } else {
+      await this.admit({ ...operation, lane: 'diagnostic' });
+    }
+    return this.diagnosticView(topicId, skillId);
   }
 
   private async admit(operation: NewOperation, create?: Topic): Promise<void> {
     const prior = this.admission(operation);
     if (prior) return this.recover(prior);
+    if (await this.publishOpening(operation)) return;
     const key = await this.hooks.getKey();
     if (key) await this.lifecycle.start();
     // Another request may have been admitted while checking the key or starting Lifecycle.
     const afterStartup = this.admission(operation);
     if (afterStartup) return this.recover(afterStartup);
+    if (await this.publishOpening(operation)) return;
     if (!key) throw new TutorError(400, 'Connect OpenRouter to start planning or tutoring.');
+    const finalPrior = this.admission(operation);
+    if (finalPrior) return this.recover(finalPrior);
     if (create) {
       this.storage.transactionSync(() => {
         const [inserted] = this.storage.sql.exec(`INSERT INTO tutor_topics (id, name) VALUES (?, ?)
@@ -299,36 +362,32 @@ export class Tutor<Env extends object = object> {
     } else {
       this.insertOperation(operation);
     }
-    // Queue the alarm before returning; GET also restores a missing queue entry from the persisted operation.
+    // Startup also restores missing queue entries from persisted operations.
     await this.jobs.ensure(operation.id);
   }
 
   private insertOperation(operation: NewOperation, status: Job['status'] = 'pending'): void {
-    this.storage.sql.exec('INSERT INTO tutor_operations (id, topic_id, skill_id, input, status) VALUES (?, ?, ?, ?, ?)',
-      operation.id, operation.topic_id, operation.skill_id, operation.input, status);
+    this.storage.sql.exec('INSERT INTO tutor_operations (id, topic_id, skill_id, lane, input, status) VALUES (?, ?, ?, ?, ?, ?)',
+      operation.id, operation.topic_id, operation.skill_id, operation.lane, operation.input, status);
   }
 
-  private replay({ id, topic_id, skill_id, input }: NewOperation): Operation | undefined {
+  private replay({ id, topic_id, skill_id, lane, input }: NewOperation): Operation | undefined {
     const prior = this.operation(id);
     if (prior) {
-      if (prior.topic_id !== topic_id || prior.skill_id !== skill_id || prior.input !== input) {
+      if (prior.topic_id !== topic_id || prior.skill_id !== skill_id || prior.lane !== lane || prior.input !== input) {
         throw new TutorError(409, 'This operation ID was already used for a different request.');
       }
       return prior;
     }
   }
 
-  private idleOperation(topicId: string, skillId: string | null): Operation | undefined {
-    const latest = this.latest(topicId, skillId);
-    if (latest?.status === 'pending') throw new TutorError(409, 'There is already a request in progress.');
-    return latest;
-  }
-
   private admission(operation: NewOperation): Operation | undefined {
     const prior = this.replay(operation);
     if (prior) return prior;
-    const { topic_id, skill_id, input } = operation;
-    const latest = this.idleOperation(topic_id, skill_id);
+    const { topic_id, skill_id, lane, input } = operation;
+    const latest = this.latest(topic_id, skill_id, lane);
+    if (lane === 'diagnostic') return latest?.status !== 'failed' ? latest : undefined;
+    if (latest?.status === 'pending') throw new TutorError(409, 'There is already a request in progress.');
     if (skill_id === null) {
       if (latest?.status === 'done') throw new TutorError(409, 'This topic already has a skill map.');
     } else {
@@ -336,30 +395,67 @@ export class Tutor<Env extends object = object> {
       const skill = this.skill(topic_id, skill_id);
       if (turn.kind === 'start') {
         if (skill.started) throw new TutorError(409, 'This lesson has already started.');
-        const placement = this.placement(skill_id);
-        if (placement) {
-          if (placement.answered < PLACEMENT_QUESTIONS) throw new TutorError(409, 'Finish the placement assessment first.');
-          if (turn.placement) throw new TutorError(409, 'The placement assessment is already complete.');
+        if (this.passed(skill_id)) {
+          throw new TutorError(409, 'This skill’s diagnostic is already passed.');
         }
+        const preparation = this.latest(topic_id, skill_id, 'preparation');
+        if (preparation?.status === 'pending') return preparation;
       } else if (!skill.started) {
         throw new TutorError(409, 'Start the lesson first.');
       }
     }
   }
 
-  private gradeChoice(operation: NewOperation, skillId: string, choice: Choice): void {
-    this.storage.transactionSync(() => {
-      if (this.replay(operation)) return;
-      this.idleOperation(operation.topic_id, skillId);
+  private async publishOpening(operation: NewOperation): Promise<boolean> {
+    const { topic_id, skill_id, lane, input } = operation;
+    if (skill_id === null || lane !== 'lesson') return false;
+    const turn: TurnInput = JSON.parse(input!);
+    if (turn.kind !== 'start') return false;
+    const preparation = this.latest(topic_id, skill_id, 'preparation');
+    if (preparation?.status !== 'done') return false;
+    const placement = this.placement(skill_id);
+    if (placement?.answered !== DIAGNOSTIC_QUESTIONS) return false;
+    const { session } = this.storage.sql.exec<{ session: string }>(
+      'SELECT session FROM tutor_preparations WHERE operation_id = ?', preparation.id).one();
+    const firstMiss = this.missedIndices(topic_id, skill_id, JSON.parse(placement.questions) as SavedQuestion[])[0];
+    // Historical quiz rows can lack the original individual choices.
+    if (firstMiss === undefined) return false;
+    const pi = await this.pi.pi();
+    const state = await pi.snapshot(tutorOutput, Number(session) as ConversationId, BACKGROUND_CONTEXT);
+    if (state?.operationId !== preparation.id || state.artifact?.kind !== 'preparation') return false;
+    const opening = validateOpenings(state.artifact.value.openings)?.[firstMiss];
+    if (!opening) return false;
+    // Snapshot reads can yield to another request that starts the lesson.
+    if (this.admission(operation)) return true;
+    const reply = { ...opening, assessment: null, card: null };
+    this.finishTurn(this.topic(topic_id), this.skill(topic_id, skill_id), turn, reply, { operation, preparation: preparation.id });
+    return true;
+  }
+
+  private gradeChoice(operation: NewOperation, skill: SkillRow, choice: Choice): Pick<Operation, 'id' | 'status'> | undefined {
+    const skillId = skill.id;
+    return this.storage.transactionSync(() => {
+      const prior = this.replay(operation);
+      const preparation = this.latest(operation.topic_id, skillId, 'preparation');
+      if (prior) return preparation;
       const placement = this.placement(skillId);
-      if (!placement || placement.answered >= PLACEMENT_QUESTIONS) {
-        throw new TutorError(409, 'There is no active placement assessment.');
+      if (!placement || placement.answered >= DIAGNOSTIC_QUESTIONS) {
+        throw new TutorError(409, 'There is no active diagnostic.');
       }
-      const question = (JSON.parse(placement.questions) as SavedQuestion[])[placement.answered];
-      if (question.id !== choice.questionId) throw new TutorError(409, 'This placement question is no longer current.');
+      const questions = JSON.parse(placement.questions) as SavedQuestion[];
+      const question = questions[placement.answered];
+      if (question.id !== choice.questionId) throw new TutorError(409, 'This diagnostic question is no longer current.');
       this.storage.sql.exec('UPDATE tutor_placements SET answered = answered + 1, correct = correct + ? WHERE skill_id = ?',
         Number(choice.option === question.correct), skillId);
       this.insertOperation(operation, 'done');
+      if (preparation) return preparation;
+      // The grade receipt and the single preparation request commit together.
+      const prep = {
+        id: crypto.randomUUID(), topic_id: operation.topic_id, skill_id: skillId, lane: 'preparation' as const,
+        input: JSON.stringify({ topic: this.topic(operation.topic_id).name, skill: skill.name, questions: questions.map(concept) }),
+      };
+      this.insertOperation(prep);
+      return { id: prep.id, status: 'pending' };
     });
   }
 
@@ -371,8 +467,7 @@ export class Tutor<Env extends object = object> {
 
   private skill(topicId: string, skillId: string): SkillRow {
     const [skill] = this.storage.sql.exec<SkillRow>(`SELECT id, name, level, session, question, question_id, assisted, placement_left,
-      placement_left = 0 AND EXISTS (SELECT 1 FROM tutor_messages WHERE skill_id = tutor_skills.id) AS started
-      FROM tutor_skills WHERE topic_id = ? AND id = ?`, topicId, skillId).toArray();
+      ${STARTED} AS started FROM tutor_skills s WHERE topic_id = ? AND id = ?`, topicId, skillId).toArray();
     if (!skill) throw new TutorError(404, 'Skill not found.');
     return skill;
   }
@@ -382,33 +477,71 @@ export class Tutor<Env extends object = object> {
       WHERE skill_id = ? AND questions IS NOT NULL`, skillId).toArray()[0];
   }
 
-  private placementView(skillId: string): PlacementAssessment | null {
+  private passed(skillId: string): boolean {
+    return this.storage.sql.exec(`SELECT 1 FROM tutor_placements
+      WHERE skill_id = ? AND answered = ? AND correct = answered`, skillId, DIAGNOSTIC_QUESTIONS).toArray().length !== 0;
+  }
+
+  private missedIndices(topicId: string, skillId: string, questions: SavedQuestion[]): number[] {
+    const choices = this.storage.sql.exec<{ question_id: string; option: number }>(`SELECT
+      json_extract(input, '$.questionId') AS question_id, json_extract(input, '$.option') AS option
+      FROM tutor_operations WHERE topic_id = ? AND skill_id = ? AND lane = 'choice' AND status = 'done'`, topicId, skillId).toArray();
+    const selected = new Map(choices.map(({ question_id, option }) => [question_id, option]));
+    return questions.flatMap(({ id, correct }, index) => selected.has(id) && selected.get(id) !== correct ? [index] : []);
+  }
+
+  private diagnosticProgress(skillId: string): DiagnosticProgress | null {
     const placement = this.placement(skillId);
     if (!placement) return null;
-    if (placement.answered === PLACEMENT_QUESTIONS) {
-      return { status: 'complete', correct: placement.correct, total: PLACEMENT_QUESTIONS };
+    if (placement.answered === DIAGNOSTIC_QUESTIONS) {
+      return { status: 'complete', correct: placement.correct, total: DIAGNOSTIC_QUESTIONS, passed: placement.correct === DIAGNOSTIC_QUESTIONS };
     }
     const { id, question: text, options } = (JSON.parse(placement.questions) as SavedQuestion[])[placement.answered];
-    return { status: 'active', number: placement.answered + 1, total: PLACEMENT_QUESTIONS, question: { id, text, options } };
+    return { status: 'active', number: placement.answered + 1, total: DIAGNOSTIC_QUESTIONS, question: { id, text, options } };
+  }
+
+  private diagnosticView(topicId: string, skillId: string): Diagnostic {
+    return { generation: job(this.latest(topicId, skillId, 'diagnostic')), progress: this.diagnosticProgress(skillId) };
   }
 
   private operation(id: string): Operation | undefined {
-    return this.storage.sql.exec<Operation>('SELECT id, topic_id, skill_id, input, status, error FROM tutor_operations WHERE id = ?', id).toArray()[0];
+    return this.storage.sql.exec<Operation>('SELECT id, topic_id, skill_id, lane, input, status, error FROM tutor_operations WHERE id = ?', id).toArray()[0];
   }
 
-  private latest(topicId: string, skillId: string | null): Operation | undefined {
-    return this.storage.sql.exec<Operation>(`SELECT id, topic_id, skill_id, input, status, error FROM tutor_operations
-      WHERE topic_id = ? AND skill_id IS ? ORDER BY seq DESC LIMIT 1`, topicId, skillId).toArray()[0];
+  private latest(topicId: string, skillId: string | null, lane: Lane): Operation | undefined {
+    return this.storage.sql.exec<Operation>(`SELECT id, topic_id, skill_id, lane, input, status, error FROM tutor_operations
+      WHERE topic_id = ? AND skill_id IS ? AND lane = ? ORDER BY seq DESC LIMIT 1`, topicId, skillId, lane).toArray()[0];
+  }
+
+  private pendingOperations(topicId?: string): string[] {
+    const sql = this.storage.sql;
+    const rows = topicId === undefined
+      ? sql.exec<{ id: string }>("SELECT id FROM tutor_operations WHERE status = 'pending' ORDER BY seq")
+      : sql.exec<{ id: string }>("SELECT id FROM tutor_operations WHERE status = 'pending' AND topic_id = ? AND lane = 'diagnostic' ORDER BY seq", topicId);
+    return rows.toArray().map(row => row.id);
   }
 
   private topicDetail({ id, name }: Topic): TopicDetail {
-    const skills = this.storage.sql.exec<Row<Skill>>('SELECT id, name, level FROM tutor_skills WHERE topic_id = ? ORDER BY position', id).toArray();
-    return { id, name, skills, plan: job(this.latest(id, null)) };
+    const rows = this.storage.sql.exec<Row<Omit<Skill, 'started'>> & { started: number }>(`SELECT s.id, s.name, s.level, ${STARTED} AS started,
+      CASE
+        WHEN p.answered = ${DIAGNOSTIC_QUESTIONS} THEN CASE WHEN p.correct = p.answered THEN 'passed' ELSE 'needs-lesson' END
+        WHEN p.questions IS NOT NULL THEN 'ready'
+        WHEN o.status = 'pending' THEN 'preparing'
+        WHEN o.status = 'failed' THEN 'failed'
+        ELSE 'unprepared'
+      END AS diagnostic
+      FROM tutor_skills s LEFT JOIN tutor_placements p ON p.skill_id = s.id
+      LEFT JOIN tutor_operations o ON o.id = (
+        SELECT id FROM tutor_operations WHERE topic_id = s.topic_id AND skill_id = s.id AND lane = 'diagnostic' ORDER BY seq DESC LIMIT 1
+      )
+      WHERE s.topic_id = ? ORDER BY s.position`, id).toArray();
+    const skills = rows.map(row => ({ ...row, started: Boolean(row.started) }));
+    return { id, name, skills, plan: job(this.latest(id, null, 'plan')) };
   }
 
   private lesson(topicId: string, skillId: string): Lesson {
     const skill = this.skill(topicId, skillId);
-    const turn = this.latest(topicId, skillId);
+    const turn = this.latest(topicId, skillId, 'lesson');
     const messages = this.storage.sql.exec<Row<Message>>('SELECT id, role, text FROM tutor_messages WHERE skill_id = ? ORDER BY seq', skillId).toArray();
     // Project only the latest uncommitted answer, so retrying a failed turn adds no duplicate.
     if (turn?.input && turn.status !== 'done') {
@@ -417,10 +550,12 @@ export class Tutor<Env extends object = object> {
     }
     const saved = this.storage.sql.exec<SavedCard>('SELECT id, prompt FROM tutor_saved WHERE skill_id = ? ORDER BY seq', skillId).toArray();
     const started = Boolean(skill.started);
-    return { messages, turn: job(turn), saved, started, placement: started ? null : this.placementView(skillId) };
+    const prep = started ? undefined : this.latest(topicId, skillId, 'preparation');
+    const preparation = prep && !this.passed(skillId) ? job(prep) : null;
+    return { messages, turn: job(turn), saved, started, preparation };
   }
 
-  private async recover(operation: Operation | undefined): Promise<void> {
+  private async recover(operation: Pick<Operation, 'id' | 'status'> | undefined): Promise<void> {
     if (operation?.status === 'pending') {
       await this.lifecycle.start();
       if (this.operation(operation.id)?.status === 'pending') await this.jobs.ensure(operation.id);
@@ -429,110 +564,150 @@ export class Tutor<Env extends object = object> {
 
   private async advance(id: string): Promise<boolean> {
     const operation = this.operation(id);
-    if (operation?.status !== 'pending') return true;
+    if (operation?.status !== 'pending') {
+      // The plan job is a durable wake for its new quiz jobs even across a
+      // crash after committing the map and before handing them to Lifecycle.
+      if (operation?.lane === 'plan' && operation.status === 'done') {
+        await this.jobs.ensureAll(this.pendingOperations(operation.topic_id));
+      }
+      return true;
+    }
     const topic = this.topic(operation.topic_id);
     const skill = operation.skill_id === null ? null : this.skill(topic.id, operation.skill_id);
-    const input: TurnInput | null = skill ? JSON.parse(operation.input!) : null;
-    if (input && !isTeachingTurn(input)) {
-      this.fail(id, JOB_FAILURE);
+    const { lane } = operation;
+    if (lane === 'choice') return true;
+    const input: TurnInput | null = lane === 'lesson' ? JSON.parse(operation.input!) : null;
+    if (input && input.kind !== 'start' && skill?.placement_left) {
+      // Don't resume a queued free-text placement turn from before multiple-choice diagnostics.
+      this.fail(id, 'Start the lesson to continue.');
       return true;
     }
-    if (skill?.placement_left && input?.kind !== 'start') {
-      // Do not resume a queued free-text placement turn from before the quiz rollout.
-      this.fail(id, 'Restart or skip placement to continue.');
-      return true;
-    }
-    const quiz = input?.kind === 'start' && input.placement;
-    const scope = skill ?? topic;
     const sql = this.storage.sql;
-    const existingSession = quiz
-      ? sql.exec<{ session: string }>('SELECT session FROM tutor_placements WHERE skill_id = ? AND operation_id = ?',
-        scope.id, id).toArray()[0]?.session ?? null
-      : scope.session;
+    const instructions = lane === 'diagnostic' ? DIAGNOSTIC_INSTRUCTIONS
+      : lane === 'preparation' ? PREPARATION_INSTRUCTIONS
+        : lane === 'lesson' ? LESSON_INSTRUCTIONS : PLANNING_INSTRUCTIONS;
+    const tools = [tutorTools[lane]];
+    const existingSession = lane === 'diagnostic'
+      ? sql.exec<{ session: string }>('SELECT session FROM tutor_placements WHERE operation_id = ?', id).toArray()[0]?.session
+      : lane === 'preparation'
+        ? sql.exec<{ session: string }>('SELECT session FROM tutor_preparations WHERE operation_id = ?', id).toArray()[0]?.session
+        : (skill ?? topic).session ?? undefined;
     let sessionId = existingSession;
-    if (sessionId === null) {
-      const instructions = quiz ? PLACEMENT_INSTRUCTIONS : skill ? LESSON_INSTRUCTIONS : PLANNING_INSTRUCTIONS;
-      const session = await this.pi.sessions.create({ agent: quiz ? { instructions, tools: [] } : { instructions } });
+    if (sessionId === undefined) {
+      const session = await this.pi.sessions.create({ agent: { instructions, tools } });
       sessionId = session.id;
-      if (quiz) {
+      if (lane === 'diagnostic') {
         sql.exec(`INSERT INTO tutor_placements (skill_id, operation_id, session) VALUES (?, ?, ?)
           ON CONFLICT(skill_id) DO UPDATE SET operation_id = excluded.operation_id, session = excluded.session`,
-        scope.id, id, sessionId);
+        skill!.id, id, sessionId);
+      } else if (lane === 'preparation') {
+        sql.exec('INSERT INTO tutor_preparations (operation_id, session) VALUES (?, ?)', id, sessionId);
       } else if (skill) sql.exec('UPDATE tutor_skills SET session = ? WHERE id = ?', sessionId, skill.id);
       else sql.exec('UPDATE tutor_topics SET session = ? WHERE id = ?', sessionId, topic.id);
-    } else {
-      // Let Pi reopen after a storage fault before reading the current store.
-      await this.pi.pi();
     }
+    const pi = await this.pi.pi();
+    const conversationId = Number(sessionId) as ConversationId;
     const session = this.pi.session(sessionId);
-    const submission = await this.piStore.submissionByRequest(Number(sessionId) as ConversationId, id, BACKGROUND_CONTEXT);
+    const submission = await this.piStore.submissionByRequest(conversationId, id, BACKGROUND_CONTEXT);
     const question = input?.kind === 'start' ? null : skill?.question ?? null;
     if (!submission) {
-      let prompt: string;
-      if (skill && input && !quiz) {
-        if (existingSession !== null) {
-          // Existing tutor sessions keep their transcript but use the current teaching policy.
-          const conversation = await this.pi.conversation(sessionId);
-          await conversation.configure({ instructions: LESSON_INSTRUCTIONS }, BACKGROUND_CONTEXT);
-        }
-        const placement = input.kind === 'start' ? this.placement(skill.id) : undefined;
-        prompt = lessonPrompt(topic.name, skill.name, input, question,
-          placement && { correct: placement.correct, total: PLACEMENT_QUESTIONS });
-      } else {
-        prompt = JSON.stringify(skill ? { topic: topic.name, skill: skill.name } : { topic: topic.name });
+      if (existingSession !== undefined) {
+        // New submissions use the configured model while retaining the transcript.
+        const conversation = await this.pi.conversation(sessionId);
+        await conversation.configure({
+          model: { provider: TUTOR_MODEL.provider, modelId: TUTOR_MODEL.id },
+          thinkingLevel: THINKING_LEVEL,
+          instructions,
+          tools,
+        }, BACKGROUND_CONTEXT);
       }
+      await pi.commit(async tx => {
+        const output = await tx.doc(tutorOutput, conversationId);
+        output.operationId = id;
+        output.artifact = null;
+      }, BACKGROUND_CONTEXT);
+      const prompt = lane === 'preparation' ? operation.input!
+        : skill && input ? this.teachingPrompt(topic, skill, input, question)
+          : JSON.stringify(skill ? { topic: topic.name, skill: skill.name } : { topic: topic.name });
       await session.submit(prompt, { operationId: id, entry: { kind: 'sneakstudy.input' } });
       return false;
     }
     if (submission.status === 'queued' || submission.status === 'placed') return false;
-    const result = await session.wait(id);
-    if (result.status === 'unanswered') {
-      this.fail(id, result.reason === 'model_error' || result.reason === 'no_model' ? PROVIDER_FAILURE : JOB_FAILURE);
-    } else if (quiz) {
-      const questions = parsePlacement(result.text ?? '');
-      if (questions) this.finishPlacement(scope.id, id, questions);
+    const state = await pi.snapshot(tutorOutput, conversationId, BACKGROUND_CONTEXT);
+    const artifact = state?.operationId === id ? state.artifact : null;
+    if (!artifact || artifact.kind !== lane) {
+      this.fail(id, submission.reason === 'model_error' || submission.reason === 'no_model' ? PROVIDER_FAILURE : RESPONSE_FAILURE);
+    } else if (artifact.kind === 'diagnostic') {
+      const questions = validateDiagnostic(artifact.value.questions);
+      if (questions) this.finishDiagnostic(skill!.id, id, questions);
       else this.fail(id, RESPONSE_FAILURE);
-    } else if (skill && input) {
-      const reply = parseReply(result.text ?? '', input, question);
+    } else if (artifact.kind === 'preparation') {
+      if (validateOpenings(artifact.value.openings)) this.complete(id);
+      else this.fail(id, RESPONSE_FAILURE);
+    } else if (artifact.kind === 'lesson' && skill && input) {
+      const reply = validateReply(artifact.value, input, question);
       if (reply) this.finishTurn(topic, skill, input, reply);
       else this.fail(id, RESPONSE_FAILURE);
-    } else {
-      const skills = parsePlan(result.text ?? '');
-      if (skills) this.finishPlan(topic.id, id, skills);
-      else this.fail(id, RESPONSE_FAILURE);
+    } else if (artifact.kind === 'plan') {
+      const skills = validatePlan(artifact.value.skills);
+      if (skills) {
+        this.finishPlan(topic.id, id, skills);
+        await this.jobs.ensureAll(this.pendingOperations(topic.id));
+      } else this.fail(id, RESPONSE_FAILURE);
     }
     return true;
+  }
+
+  private teachingPrompt(topic: Topic, skill: SkillRow, input: TurnInput, question: string | null): string {
+    const publishedOpener = skill.question_id === null ? undefined : this.storage.sql.exec<{ text: string }>(
+      'SELECT m.text FROM tutor_preparations p JOIN tutor_messages m ON m.id = p.published_message_id WHERE m.id = ?',
+      skill.question_id).toArray()[0]?.text;
+    const placement = input.kind === 'start' || publishedOpener ? this.placement(skill.id) : undefined;
+    if (placement?.answered !== DIAGNOSTIC_QUESTIONS) return lessonPrompt(topic.name, skill.name, input, question, undefined, publishedOpener);
+    const questions = JSON.parse(placement.questions) as SavedQuestion[];
+    const missed = this.missedIndices(topic.id, skill.id, questions).map(index => concept(questions[index]));
+    return lessonPrompt(topic.name, skill.name, input, question,
+      { correct: placement.correct, total: DIAGNOSTIC_QUESTIONS, missed }, publishedOpener);
   }
 
   private fail(id: string, error: string): void {
     this.storage.sql.exec("UPDATE tutor_operations SET status = 'failed', error = ? WHERE id = ? AND status = 'pending'", error, id);
   }
 
+  private complete(id: string): void {
+    this.storage.sql.exec("UPDATE tutor_operations SET status = 'done' WHERE id = ?", id);
+  }
+
   private finishPlan(topicId: string, operationId: string, skills: string[]): void {
     const sql = this.storage.sql;
     this.storage.transactionSync(() => {
       skills.forEach((name, position) => {
-        sql.exec('INSERT INTO tutor_skills (id, topic_id, name, position) VALUES (?, ?, ?, ?)', crypto.randomUUID(), topicId, name, position);
+        const skillId = crypto.randomUUID();
+        sql.exec('INSERT INTO tutor_skills (id, topic_id, name, position) VALUES (?, ?, ?, ?)', skillId, topicId, name, position);
+        this.insertOperation({ id: crypto.randomUUID(), topic_id: topicId, skill_id: skillId, lane: 'diagnostic', input: null });
       });
-      sql.exec("UPDATE tutor_operations SET status = 'done' WHERE id = ?", operationId);
+      this.complete(operationId);
     });
   }
 
-  private finishPlacement(skillId: string, id: string, questions: PlacementQuestion[]): void {
+  private finishDiagnostic(skillId: string, id: string, questions: DiagnosticQuestion[]): void {
     const sql = this.storage.sql;
     const saved = questions.map(question => ({ ...question, id: crypto.randomUUID() }));
     this.storage.transactionSync(() => {
       sql.exec('UPDATE tutor_placements SET questions = ? WHERE skill_id = ?', JSON.stringify(saved), skillId);
-      sql.exec("UPDATE tutor_operations SET status = 'done' WHERE id = ?", id);
+      this.complete(id);
     });
   }
 
-  private finishTurn(topic: Topic, skill: SkillRow, input: TeachingTurn, reply: Reply): void {
+  private finishTurn(
+    topic: Topic, skill: SkillRow, input: TurnInput, reply: Reply, warm?: { operation: NewOperation; preparation: string },
+  ): void {
     const sql = this.storage.sql;
     const tutorText = reply.text && reply.question ? `${reply.text}\n\n${reply.question}` : reply.question ?? reply.text;
     const tutor: Message = { id: `${input.id}:tutor`, role: 'tutor', text: tutorText };
     const learner = learnerMessage(input);
     this.storage.transactionSync(() => {
+      if (warm) this.insertOperation(warm.operation);
       if (learner) this.writeMessage(topic, skill, learner);
       this.writeMessage(topic, skill, tutor);
       const level = this.recordEvidence(skill, learner, reply);
@@ -543,12 +718,13 @@ export class Tutor<Env extends object = object> {
       }
       const next = this.nextCheck(skill, input, reply, tutor.id);
       sql.exec('UPDATE tutor_skills SET level = ?, question = ?, question_id = ?, assisted = ?, placement_left = 0 WHERE id = ?',
-        level, next.question, next.id, next.assisted, skill.id);
-      sql.exec("UPDATE tutor_operations SET status = 'done' WHERE id = ?", input.id);
+        level, next.question, next.id, warm ? 1 : next.assisted, skill.id);
+      if (warm) sql.exec('UPDATE tutor_preparations SET published_message_id = ? WHERE operation_id = ?', tutor.id, warm.preparation);
+      this.complete(input.id);
     });
   }
 
-  private writeMessage(topic: Topic, skill: Skill, message: Message): void {
+  private writeMessage(topic: Topic, skill: SkillRow, message: Message): void {
     this.storage.sql.exec('INSERT INTO tutor_messages (id, skill_id, role, text) VALUES (?, ?, ?, ?)', message.id, skill.id, message.role, message.text);
     this.hooks.indexLesson({
       topicId: topic.id, skillId: skill.id, sourceId: message.id, title: `${topic.name} / ${skill.name}`, text: message.text,
@@ -571,7 +747,7 @@ export class Tutor<Env extends object = object> {
     return 'Practiced';
   }
 
-  private nextCheck(skill: SkillRow, input: TeachingTurn, reply: Reply, sourceId: string) {
+  private nextCheck(skill: SkillRow, input: TurnInput, reply: Reply, sourceId: string) {
     const fresh = { question: reply.question, id: reply.question ? sourceId : null };
     switch (input.kind) {
       case 'start':

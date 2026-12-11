@@ -4,11 +4,14 @@ export interface Topic {
 }
 
 export type SkillLevel = 'Unassessed' | 'Practiced' | 'Independent';
+export type DiagnosticStatus = 'unprepared' | 'preparing' | 'ready' | 'passed' | 'needs-lesson' | 'failed';
 
 export interface Skill {
   id: string;
   name: string;
   level: SkillLevel;
+  diagnostic: DiagnosticStatus;
+  started: boolean;
 }
 
 export interface Job {
@@ -28,21 +31,30 @@ export interface Message {
   text: string;
 }
 
-export type PlacementAssessment =
+export type DiagnosticProgress =
   | { status: 'active'; number: number; total: number; question: { id: string; text: string; options: string[] } }
-  | { status: 'complete'; correct: number; total: number };
+  | { status: 'complete'; correct: number; total: number; passed: boolean };
+
+export interface Diagnostic {
+  generation: Job | null;
+  progress: DiagnosticProgress | null;
+}
+
+export type DiagnosticInput = { id: string } & (
+  | { kind: 'prepare' }
+  | { kind: 'choice'; questionId: string; option: number }
+);
 
 export interface Lesson {
   messages: Message[];
   turn: Job | null;
   saved: { id: string; prompt: string }[];
   started: boolean;
-  placement: PlacementAssessment | null;
+  preparation: Job | null;
 }
 
 export type TurnInput = { id: string } & (
-  | { kind: 'start'; placement: boolean }
-  | { kind: 'choice'; questionId: string; option: number }
+  | { kind: 'start' }
   | { kind: 'answer'; text: string }
   | { kind: 'hint' | 'tell' }
 );
