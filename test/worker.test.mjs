@@ -244,7 +244,7 @@ test('topic creation starts its map without a view and placement advances throug
   const replies = [
     { skills: ['Virtual memory', 'Scheduling'] },
     { questions },
-    { text: '', question: 'Why can two processes use the same virtual address?', assessment: null, card: null },
+    { text: 'Ready to put virtual memory into practice?', question: 'Why can two processes use the same virtual address?', assessment: null, card: null },
   ];
   const planStarted = Promise.withResolvers();
   const upstream = openRouter(replies);
@@ -305,7 +305,7 @@ test('topic creation starts its map without a view and placement advances throug
   const practice = await completed(client, lessonPath, 'turn', await client.request(lessonPath, { method: 'POST', body: practiceStart }));
   assert.equal(practice.started, true);
   assert.equal(practice.placement, null);
-  assert.match(practice.messages.at(-1).text, /same virtual address/);
+  assert.equal(practice.messages.at(-1).text, 'Why can two processes use the same virtual address?');
 });
 
 test('learn, find the original explanation, and review after disconnecting the model', async (t) => {

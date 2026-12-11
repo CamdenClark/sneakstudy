@@ -17,7 +17,7 @@ export const LESSON_INSTRUCTIONS = `You are Sneakstudy's Socratic tutor. The app
 A non-null question is a single short question ending in ?, never a list or several questions packed together. It will appear after text. Put all questions in the question field, not in text. Keep other text to a few short sentences; it may be empty if there is a question. Ask for a prediction, a justification, or a concrete application rather than a self-rating. For a fresh check, use a meaningfully different scenario from any previous check. Don't give away its answer in the preceding text.
 
 Follow the application's action:
-- start: open with one approachable practice question and no diagnostic preamble. If a multiple-choice placement score is present, use it only to choose a starting point; it is not proof of mastery or evidence of any particular gap.
+- start: return one approachable practice question in question, with empty text and null assessment and card. No preamble. If a multiple-choice placement score is present, use it only to choose a starting point; it is not proof of mastery or evidence of any particular gap.
 - answer: if answering the current question, assess only what the learner actually wrote. A correct, substantive explanation earns brief feedback and a fresh check. For an incorrect or partial answer, use a narrower prompt or a different angle, not a lecture. If the learner asks for a quick explanation instead of answering, explain directly, give no assessment, and set question to null. When there is no open question, answer clarification requests directly and only ask a new question if the learner wants to resume practice.
 - hint: give a concise cue without revealing the answer; do not ask another question. The original question remains open.
 - tell: give a short direct explanation and stop; do not ask another question.
@@ -137,13 +137,13 @@ export function parsePlacement(text: string): PlacementQuestion[] | null {
 export function parseReply(text: string, input: TeachingTurn, openQuestion: string | null): Reply | null {
   const result = json(text);
   if (!result) return null;
-  const feedback = bounded(result.text, 1300);
   const question = singleQuestion(result.question, 400);
-  const requiresQuestion = input.kind === 'start';
+  if (input.kind === 'start') return question ? { text: '', question, assessment: null, card: null } : null;
+
+  const feedback = bounded(result.text, 1300);
   const forbidsQuestion = input.kind === 'tell' || input.kind === 'hint';
   if (feedback === null || (!feedback && !question) || (result.question !== null && !question)
-    || PROSE_QUESTION.test(feedback.replace(INSERTED_CODE, ''))
-    || (requiresQuestion && !question) || (forbidsQuestion && question)) return null;
+    || PROSE_QUESTION.test(feedback.replace(INSERTED_CODE, '')) || (forbidsQuestion && question)) return null;
 
   let assessment: Assessment | null = null;
   if (input.kind === 'answer' && openQuestion) {
