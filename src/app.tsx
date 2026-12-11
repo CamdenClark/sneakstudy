@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Diagnostic, DiagnosticInput, Home, Lesson, Rating, ReviewCard, SearchHit, Skill, Topic, TopicDetail, TurnInput } from './shared';
-import { TUTOR_MODEL } from './model';
+import { TUTOR_MODEL_NAME } from './shared';
 import { action, ApiError, describe, readLocal, request, SessionChanged, useOnline, useOperation, useRatingQueue, useResource, useWork, writeLocal } from './ui-state';
 import type { RatingQueue, Request } from './ui-state';
 import './app.css';
@@ -858,7 +858,7 @@ function SettingsPage({ connected, call, back, connection, onProvider, signOut }
     <section className="panel" aria-labelledby="provider-heading">
       <div className="settings-heading"><h2 id="provider-heading">OpenRouter</h2><span className={`badge ${connected ? 'level-independent' : ''}`}>{connected ? 'Connected' : 'Not connected'}</span></div>
       <p>Authorize Sneakstudy on OpenRouter to use your credits for diagnostics and lessons. Search and saved reviews work without a connection.</p>
-      <p className="muted">Tutor model: {TUTOR_MODEL.name}</p>
+      <p className="muted">Tutor model: {TUTOR_MODEL_NAME}</p>
       <div className="actions">
         <button className="button primary" disabled={!!busy} onClick={() => void change(false)}>{busy === 'connect' ? 'Opening OpenRouter…' : connected ? 'Reconnect OpenRouter' : 'Connect OpenRouter'}</button>
         {connected && <button className="button secondary" disabled={!!busy} onClick={() => void change(true)}>{busy === 'remove' ? 'Disconnecting…' : 'Disconnect'}</button>}

@@ -5,6 +5,7 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { Miniflare, Response } from 'miniflare';
+import { createEmptyCard } from 'ts-fsrs';
 
 const origin = 'http://localhost:8787';
 const issuer = 'https://test.cloudflareaccess.com';
@@ -45,6 +46,7 @@ const diagnostics = {
 
 async function openPilot(t, outboundService, configured = true) {
   const worker = new Miniflare({
+    unsafeInspectDurableObjects: true,
     workers: [{
       config: {
         name: 'sneakstudy-test',
@@ -130,13 +132,18 @@ function openRouter(respond = () => undefined, exchange = () => Response.json({ 
     const body = await request.json();
     assert.equal(body.model, model);
     assert.equal(body.stream, true);
+    assert.equal(body.reasoning?.effort, 'low', 'Gemini 4 Neon does not accept minimal reasoning');
+    assert.equal(body.max_tokens, 2400);
     assert.equal(body.response_format, undefined);
     const user = body.messages.findLast(({ role }) => role === 'user');
     const text = typeof user?.content === 'string' ? user.content : user?.content.map(({ text }) => text).join('');
     const payload = JSON.parse(text);
     const expectedTool = payload.action ? 'publish_tutor_turn' : payload.questions ? 'publish_lesson_draft'
       : payload.skill ? 'publish_diagnostic' : 'publish_skill_map';
-    assert.deepEqual(body.tools.map(({ function: { name } }) => name), [expectedTool]);
+    assert.deepEqual(body.tools.map(({ type, function: { name } }) => ({ type, name })), [
+      { type: 'function', name: expectedTool },
+    ]);
+    assert.deepEqual(body.tool_choice, { type: 'function', function: { name: expectedTool } });
     const next = await respond(payload);
     assert.ok(next, 'unexpected provider call');
     const chunk = { id: 'chatcmpl-local', object: 'chat.completion.chunk', created: 1, model };
@@ -440,4 +447,100 @@ test('learn, find the original explanation, and review after disconnecting the m
   await client.request('/review', { method: 'POST', body: { ...rating, id: crypto.randomUUID() }, status: 409 });
   assert.deepEqual(await client.request('/review'), []);
   assert.equal((await client.request('/home')).connected, false);
+});
+
+test('a previous-release lesson keeps its history, evidence and review links when tutoring resumes', async (t) => {
+  const topic = { id: crypto.randomUUID(), name: 'Operating systems' };
+  const skill = { id: crypto.randomUUID(), name: 'Virtual memory' };
+  const topicPath = `/topics/${topic.id}`;
+  const lessonPath = `${topicPath}/skills/${skill.id}`;
+  const start = { id: crypto.randomUUID(), kind: 'start' };
+  const firstAnswer = { id: crypto.randomUUID(), kind: 'answer', text: 'The writer receives a private page.' };
+  const firstCheck = 'What happens when a process writes to a shared copy-on-write page?';
+  const openCheck = 'What does the parent process see after the child writes?';
+  const oldMessages = [
+    { id: `${start.id}:tutor`, role: 'tutor', text: firstCheck },
+    { id: `${firstAnswer.id}:learner`, role: 'learner', text: firstAnswer.text },
+    { id: `${firstAnswer.id}:tutor`, role: 'tutor', text: `The child gets a private page.\n\n${openCheck}` },
+  ];
+  const oldCard = { id: crypto.randomUUID(), prompt: firstCheck };
+  const cardAnswer = 'The writer receives a private page.';
+  const answer = { id: crypto.randomUUID(), kind: 'answer', text: 'The parent still sees the original bytes.' };
+  const reply = {
+    text: 'The child writes to a separate physical page, so the original bytes stay visible to the parent.',
+    question: 'What happens on the next write by the child?',
+    assessment: { grade: 'demonstrated', quote: answer.text },
+    card: null,
+  };
+  let answerRequests = 0;
+  const worker = await openPilot(t, openRouter(({ action, openQuestion }) => {
+    answerRequests++;
+    assert.equal(action, 'answer');
+    assert.equal(openQuestion, openCheck);
+    return reply;
+  }));
+  const client = browser(worker);
+  await connectFixture(client);
+  const learner = { name: 'camden' };
+  const sql = await worker.unsafeGetDurableObjectStorage('sneakstudy-test', 'Learner', learner);
+
+  // Seed only the SQL state written by the previous release, without creating a lesson document.
+  await sql.exec('INSERT INTO tutor_topics (id, name) VALUES (?, ?)', topic.id, topic.name);
+  await sql.exec(`INSERT INTO tutor_skills (id, topic_id, name, position, level, question, question_id)
+    VALUES (?, ?, ?, 0, 'Practiced', ?, ?)`, skill.id, topic.id, skill.name, openCheck, oldMessages[2].id);
+  for (const action of [start, firstAnswer]) {
+    await sql.exec(`INSERT INTO tutor_operations (id, topic_id, skill_id, lane, input, status)
+      VALUES (?, ?, ?, 'lesson', ?, 'done')`, action.id, topic.id, skill.id, JSON.stringify(action));
+  }
+  for (const message of oldMessages) {
+    await sql.exec('INSERT INTO tutor_messages (id, skill_id, role, text) VALUES (?, ?, ?, ?)',
+      message.id, skill.id, message.role, message.text);
+  }
+  await sql.exec(`INSERT INTO tutor_evidence (answer_id, skill_id, check_id, check_key, grade, quote, assisted)
+    VALUES (?, ?, ?, ?, 'demonstrated', ?, 0)`, oldMessages[1].id, skill.id, oldMessages[0].id, firstCheck.toLowerCase(), firstAnswer.text);
+  await sql.exec('INSERT INTO tutor_saved (skill_id, id, prompt) VALUES (?, ?, ?)', skill.id, oldCard.id, oldCard.prompt);
+  const due = new Date(0);
+  await sql.exec(`INSERT INTO app_card (id, topic_id, topic_name, skill_id, source_id, prompt, answer, normalized_prompt, schedule, due_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    oldCard.id, topic.id, topic.name, skill.id, oldMessages[2].id, oldCard.prompt, cardAnswer,
+    firstCheck.toLowerCase().slice(0, -1).replaceAll('-', ' '), JSON.stringify(createEmptyCard(due)), due.getTime());
+  await sql.exec('ALTER TABLE tutor_skills DROP COLUMN lesson_started');
+
+  await worker.unsafeEvictDurableObject('sneakstudy-test', 'Learner', learner);
+  const imported = await client.request(lessonPath);
+  assert.equal(imported.started, true);
+  assert.deepEqual(imported.messages, oldMessages);
+  assert.deepEqual(imported.saved, [oldCard]);
+  assert.equal((await client.request(topicPath)).skills[0].level, 'Practiced');
+
+  await worker.unsafeEvictDurableObject('sneakstudy-test', 'Learner', learner);
+  const result = await completed(client, lessonPath, 'turn', await client.request(lessonPath, { method: 'POST', body: answer }));
+  const newTutor = { id: `${answer.id}:tutor`, role: 'tutor', text: `${reply.text}\n\n${reply.question}` };
+  const allMessages = [...oldMessages, { id: `${answer.id}:learner`, role: 'learner', text: answer.text }, newTutor];
+  assert.deepEqual(result.messages, allMessages);
+  assert.deepEqual(result.saved, [oldCard]);
+  assert.equal((await client.request(topicPath)).skills[0].level, 'Independent', 'The new check builds on the old lesson evidence');
+  assert.deepEqual(await sql.exec('SELECT id, role, text FROM tutor_messages WHERE skill_id = ? ORDER BY seq', skill.id), oldMessages,
+    'The new turn must not be written back to the legacy message table');
+
+  await worker.unsafeEvictDurableObject('sneakstudy-test', 'Learner', learner);
+  assert.deepEqual((await client.request(lessonPath)).messages, allMessages);
+  const replay = await client.request(lessonPath, { method: 'POST', body: answer });
+  assert.deepEqual(replay.messages, allMessages);
+  assert.deepEqual(replay.saved, [oldCard]);
+
+  // Re-create the durable boundary after Pi commits but before the SQL projections settle.
+  await sql.exec("UPDATE tutor_operations SET status = 'pending' WHERE id = ?", answer.id);
+  await sql.exec("UPDATE tutor_skills SET level = 'Practiced' WHERE id = ?", skill.id);
+  await worker.unsafeEvictDurableObject('sneakstudy-test', 'Learner', learner);
+  const recovered = await completed(client, lessonPath, 'turn', await client.request(lessonPath));
+  assert.deepEqual(recovered.messages, allMessages);
+  assert.equal((await client.request(topicPath)).skills[0].level, 'Independent');
+  assert.equal(answerRequests, 1, 'Recovering SQL projections does not call the tutor again');
+  const [review] = await client.request(`/review?topicId=${topic.id}`);
+  assert.equal(review?.id, oldCard.id);
+  assert.equal(review.sourceId, oldMessages[2].id);
+  assert.equal(review.answer, cardAnswer);
+  const hits = await client.request('/search?q=separate physical page');
+  assert.ok(hits.some((hit) => hit.kind === 'lesson' && hit.sourceId === newTutor.id));
 });

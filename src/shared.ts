@@ -1,3 +1,5 @@
+export const TUTOR_MODEL_NAME = 'Gemini 4 Neon';
+
 export interface Topic {
   id: string;
   name: string;
