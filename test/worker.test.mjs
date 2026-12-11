@@ -1,16 +1,37 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { Miniflare, Response } from 'miniflare';
 
 const origin = 'http://localhost:8787';
-const owner = 'a'.repeat(64);
-const other = 'b'.repeat(64);
+const issuer = 'https://test.cloudflareaccess.com';
+const audience = 'a'.repeat(64);
+const email = 'owner@example.com';
+const keyID = 'pilot-test';
+const { publicKey, privateKey } = await generateKeyPair('RS256', { extractable: true });
+const jwks = { keys: [{ ...await exportJWK(publicKey), kid: keyID, alg: 'RS256' }] };
+const jwtHeader = 'cf-access-jwt-assertion';
+
+function sign({ address = email, aud = audience, iss = issuer, expires = '1h' } = {}) {
+  return new SignJWT({ email: address, type: 'app' })
+    .setProtectedHeader({ alg: 'RS256', kid: keyID })
+    .setSubject('test-user')
+    .setIssuer(iss)
+    .setAudience(aud)
+    .setIssuedAt()
+    .setExpirationTime(expires)
+    .sign(privateKey);
+}
+
+const allowedJWT = await sign();
+const rejectedJWT = await sign({ address: 'other@example.com' });
 const providerKey = `sk-or-v1-${'c'.repeat(64)}`;
 const model = 'openai/gpt-4.1-mini';
 
-async function openPilot(t, outboundService) {
+async function openPilot(t, outboundService, configured = true) {
   const worker = new Miniflare({
     workers: [{
       config: {
@@ -24,11 +45,18 @@ async function openPilot(t, outboundService) {
         exports: { Learner: { type: 'durable-object', storage: 'sqlite' } },
         env: {
           LEARNER: { type: 'durable-object', worker: 'sneakstudy-test', exportName: 'Learner' },
-          PILOT_INVITES: { type: 'text', value: JSON.stringify({ owner, other }) },
+          ...(configured ? {
+            ACCESS_ISSUER: { type: 'text', value: issuer },
+            ACCESS_AUDIENCE: { type: 'text', value: audience },
+            ACCESS_EMAIL: { type: 'text', value: email },
+          } : {}),
           CREDENTIAL_KEY: { type: 'text', value: 'd'.repeat(64) },
         },
       },
-      dev: { outboundService: { type: 'fetcher', handler: outboundService } },
+      dev: { outboundService: { type: 'fetcher', handler(request) {
+        if (request.url === `${issuer}/cdn-cgi/access/certs`) return Response.json(jwks);
+        return outboundService(request);
+      } } },
     }],
   });
   t.after(() => worker.dispose());
@@ -36,7 +64,7 @@ async function openPilot(t, outboundService) {
   return worker;
 }
 
-function browser(worker) {
+function browser(worker, jwt = allowedJWT) {
   let cookie = '';
   return {
     get cookie() { return cookie; },
@@ -45,17 +73,20 @@ function browser(worker) {
         method,
         headers: {
           origin,
+          [jwtHeader]: jwt,
           ...(cookie ? { cookie } : {}),
           ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
           ...headers,
         },
         body: body === undefined ? undefined : JSON.stringify(body),
+        redirect: 'manual',
       });
-      const data = await response.json();
+      const data = response.status === 303 ? { redirect: response.headers.get('location') } : await response.json();
       assert.equal(response.status, status, `${method} ${path}: ${JSON.stringify(data)}`);
       const next = response.headers.get('set-cookie');
       if (next) {
-        assert.match(next, /HttpOnly; SameSite=Strict/);
+        assert.match(next, /HttpOnly/i);
+        assert.match(next, /SameSite=Lax/i);
         cookie = next.split(';', 1)[0];
       }
       return data;
@@ -73,12 +104,15 @@ async function completed(client, path, field, snapshot) {
   return snapshot;
 }
 
-function openRouter(responses) {
+function openRouter(responses, exchange = () => Response.json({ key: providerKey })) {
   return async (request) => {
     const url = new URL(request.url);
     assert.equal(url.origin, 'https://openrouter.ai');
-    if (request.headers.get('authorization') !== `Bearer ${providerKey}`) return Response.json({}, { status: 401 });
-    if (url.pathname === '/api/v1/key' && request.method === 'GET') return Response.json({ data: {} });
+    if (url.pathname === '/api/v1/auth/keys') {
+      assert.equal(request.method, 'POST');
+      return exchange(await request.json());
+    }
+    assert.equal(request.headers.get('authorization'), `Bearer ${providerKey}`);
     assert.equal(url.pathname, '/api/v1/chat/completions');
     assert.equal(request.method, 'POST');
     const body = await request.json();
@@ -97,22 +131,102 @@ function openRouter(responses) {
   };
 }
 
-test('pilot sessions reject foreign origins, isolate accounts and revoke on logout', async (t) => {
+test('only the allowed email can use the API with an authentic, current Access token', async (t) => {
   const worker = await openPilot(t, () => { throw new Error('Unexpected provider call'); });
-  const alice = browser(worker);
-  const bob = browser(worker);
-  await alice.request('/home', { headers: { 'x-sneakstudy-session': owner }, status: 401 });
-  await alice.request('/login', { method: 'POST', body: { invite: `owner.${other}` }, status: 401 });
-  await alice.request('/login', { method: 'POST', body: { invite: `owner.${owner}` }, headers: { origin: 'https://other.example' }, status: 403 });
-  await alice.request('/login', { method: 'POST', body: { invite: `owner.${owner}` } });
-  await bob.request('/login', { method: 'POST', body: { invite: `other.${other}` } });
-  const created = await alice.request('/topics', { method: 'POST', body: { name: 'Operating systems' }, status: 201 });
-  assert.deepEqual((await alice.request('/home')).topics, [created]);
-  assert.deepEqual((await bob.request('/home')).topics, []);
-  await bob.request(`/topics/${created.id}`, { status: 404 });
-  const prior = alice.cookie;
-  await alice.request('/logout', { method: 'POST' });
-  await alice.request('/home', { headers: { cookie: prior }, status: 401 });
+  const client = browser(worker);
+  const stranger = browser(worker, rejectedJWT);
+  await browser(worker, '').request('/home', { headers: { 'cf-access-authenticated-user-email': email }, status: 401 });
+  await stranger.request('/home', { status: 403 });
+  await browser(worker, await sign({ address: 'owner+alias@example.com' })).request('/home', { status: 403 });
+  await browser(worker, await sign({ aud: 'another-app' })).request('/home', { status: 403 });
+  await browser(worker, await sign({ iss: 'https://another.cloudflareaccess.com' })).request('/home', { status: 403 });
+  await browser(worker, await sign({ expires: 1 })).request('/home', { status: 403 });
+  const [header, payload, signature] = allowedJWT.split('.');
+  const tampered = `${header}.${payload}.${signature[0] === 'z' ? 'y' : 'z'}${signature.slice(1)}`;
+  await browser(worker, tampered).request('/home', { status: 403 });
+  await client.request('/topics', { method: 'POST', body: { name: 'Operating systems' }, headers: { origin: 'https://other.example' }, status: 403 });
+  await client.request('/login', { method: 'POST', body: { invite: 'old-invite' }, status: 404 });
+  const created = await client.request('/topics', { method: 'POST', body: { name: 'Operating systems' }, status: 201 });
+  assert.deepEqual((await client.request('/home')).topics, [created]);
+  await stranger.request(`/topics/${created.id}`, { status: 403 });
+});
+
+test('an unconfigured deployment does not open the learner API', async (t) => {
+  const worker = await openPilot(t, () => { throw new Error('Unexpected provider call'); }, false);
+  await browser(worker).request('/home', { status: 503 });
+});
+
+async function beginOAuth(client, back) {
+  const { url } = await client.request('/provider/authorize', { method: 'POST', body: { back } });
+  return new URL(url);
+}
+
+function callbackPath(auth, code, state = auth.searchParams.get('state')) {
+  const callback = new URL(auth.searchParams.get('callback_url'));
+  if (code !== null) callback.searchParams.set('code', code);
+  if (state !== null) callback.searchParams.set('state', state);
+  return `${callback.pathname.slice('/api'.length)}${callback.search}`;
+}
+
+test('OpenRouter exchanges only a matching PKCE callback and rejects replays and cancelled connections', async (t) => {
+  let auth;
+  let calls = 0;
+  const worker = await openPilot(t, openRouter([], (body) => {
+    calls++;
+    assert.equal(body.code_challenge_method, 'S256');
+    assert.match(body.code_verifier, /^[A-Za-z0-9_-]{43,128}$/);
+    assert.equal(createHash('sha256').update(body.code_verifier).digest('base64url'), auth.searchParams.get('code_challenge'));
+    assert.equal(auth.href.includes(body.code_verifier), false);
+    if (body.code === 'rejected') return Response.json({ error: 'upstream refused' }, { status: 400 });
+    assert.equal(body.code, 'accepted');
+    return Response.json({ key: providerKey });
+  }));
+  const client = browser(worker);
+  await client.request('/provider/authorize', { method: 'POST', body: { back: 'https://other.example' }, status: 400 });
+  auth = await beginOAuth(client, '#/topics');
+  assert.equal(`${auth.origin}${auth.pathname}`, 'https://openrouter.ai/auth');
+  assert.equal(auth.searchParams.get('code_challenge_method'), 'S256');
+  assert.equal(new URL(auth.searchParams.get('callback_url')).pathname, '/api/provider/callback');
+  const valid = callbackPath(auth, 'accepted');
+  const cookie = client.cookie;
+  assert.match((await browser(worker).request(valid, { status: 303 })).redirect, /connection=failed/);
+  assert.match((await client.request(callbackPath(auth, 'accepted', 'different-state'), { status: 303 })).redirect, /connection=failed/);
+  assert.equal(calls, 0);
+  const connected = await client.request(valid, { status: 303 });
+  assert.match(connected.redirect, /connection=connected/);
+  assert.match(connected.redirect, /back=%23%2Ftopics/);
+  assert.equal(connected.redirect.includes(providerKey), false);
+  assert.equal((await client.request('/home')).connected, true);
+  assert.match((await client.request(valid, { status: 303, headers: { cookie } })).redirect, /connection=failed/);
+  assert.equal(calls, 1);
+
+  auth = await beginOAuth(client);
+  assert.match((await client.request(callbackPath(auth, 'rejected'), { status: 303 })).redirect, /connection=failed/);
+  assert.equal((await client.request('/home')).connected, true);
+  auth = await beginOAuth(client);
+  assert.match((await client.request(callbackPath(auth, null, null), { status: 303 })).redirect, /connection=cancelled/);
+  assert.equal(calls, 2);
+});
+
+test('disconnect wins against an in-flight OpenRouter callback', async (t) => {
+  const sent = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const worker = await openPilot(t, openRouter([], async () => {
+    sent.resolve();
+    await release.promise;
+    return Response.json({ key: providerKey });
+  }));
+  const client = browser(worker);
+  const auth = await beginOAuth(client);
+  const pending = client.request(callbackPath(auth, 'in-flight'), { status: 303 });
+  try {
+    await Promise.race([sent.promise, delay(2000, undefined, { ref: false }).then(() => assert.fail('Code exchange did not start'))]);
+    await client.request('/provider', { method: 'DELETE' });
+  } finally {
+    release.resolve();
+  }
+  assert.match((await pending).redirect, /connection=failed/);
+  assert.equal((await client.request('/home')).connected, false);
 });
 
 test('learn, find the original explanation, and review after disconnecting the model', async (t) => {
@@ -136,11 +250,9 @@ test('learn, find the original explanation, and review after disconnecting the m
   ];
   const worker = await openPilot(t, openRouter(responses));
   const client = browser(worker);
-  const outsider = browser(worker);
-  await client.request('/login', { method: 'POST', body: { invite: `owner.${owner}` } });
-  await outsider.request('/login', { method: 'POST', body: { invite: `other.${other}` } });
-  await client.request('/provider', { method: 'PUT', body: { key: `sk-or-v1-${'e'.repeat(64)}` }, status: 400 });
-  await client.request('/provider', { method: 'PUT', body: { key: providerKey } });
+  const outsider = browser(worker, rejectedJWT);
+  const auth = await beginOAuth(client);
+  assert.match((await client.request(callbackPath(auth, 'accepted'), { status: 303 })).redirect, /connection=connected/);
   const topic = await client.request('/topics', { method: 'POST', body: { name: 'Operating systems' }, status: 201 });
   const topicPath = `/topics/${topic.id}`;
   const planInput = { id: crypto.randomUUID() };
@@ -163,14 +275,14 @@ test('learn, find the original explanation, and review after disconnecting the m
   assert.equal((await client.request(topicPath)).skills[0].level, 'Practiced');
 
   await client.request('/provider', { method: 'DELETE' });
-  await worker.unsafeEvictDurableObject('sneakstudy-test', 'Learner', { name: 'owner' });
+  await worker.unsafeEvictDurableObject('sneakstudy-test', 'Learner', { name: 'camden' });
   const resumed = await client.request(lessonPath);
   assert.equal(resumed.messages.at(-1).text.includes('second write'), true);
   const hits = await client.request('/search?q=copy-on-write');
   assert.ok(hits.some((hit) => hit.kind === 'lesson' && resumed.messages.some((message) => message.id === hit.sourceId && message.text.includes(reply))));
   assert.ok(hits.some((hit) => hit.kind === 'review' && hit.id === learned.saved[0].id));
-  assert.deepEqual(await outsider.request('/search?q=copy-on-write'), []);
-  assert.deepEqual(await outsider.request('/review'), []);
+  await outsider.request('/search?q=copy-on-write', { status: 403 });
+  await outsider.request('/review', { status: 403 });
 
   const batch = await client.request(`/review?topicId=${topic.id}`);
   const card = batch.find((entry) => entry.id === learned.saved[0].id);

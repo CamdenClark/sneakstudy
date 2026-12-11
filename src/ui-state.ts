@@ -15,7 +15,8 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
   headers.set('Accept', 'application/json');
   if (init?.body) headers.set('Content-Type', 'application/json');
-  const res = await fetch(`/api${path}`, { ...init, headers, cache: 'no-store', credentials: 'same-origin' });
+  const res = await fetch(`/api${path}`, { ...init, headers, cache: 'no-store', credentials: 'same-origin', redirect: 'manual' });
+  if (res.type === 'opaqueredirect') throw new ApiError(401, 'Sign in to Sneakstudy.');
   if (!res.ok) {
     const body: unknown = await res.json().catch(() => null);
     const message = body && typeof body === 'object' && 'error' in body && typeof body.error === 'string' ? body.error : '';

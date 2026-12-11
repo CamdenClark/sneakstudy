@@ -9,13 +9,14 @@ import './app.css';
 type AccountHome = Home & { account: string };
 type Thread = { topicId: string; skillId: string };
 type Source = { kind: 'lesson' | 'review'; id: string; fallback?: string };
+type ConnectionResult = 'connected' | 'failed' | 'cancelled';
 type Route =
   | { page: 'today' | 'topics' | 'missing' }
   | { page: 'topic'; topicId: string }
   | ({ page: 'lesson'; source?: Source } & Thread)
   | { page: 'review'; topicId?: string }
   | { page: 'search'; q: string }
-  | { page: 'settings'; back?: string };
+  | { page: 'settings'; back?: string; connection?: ConnectionResult };
 
 const today = '#/today';
 const topics = '#/topics';
@@ -47,7 +48,9 @@ function parseRoute(address: string): Route {
     case '#/search': return { page: 'search', q: query.get('q') || '' };
     case settings: {
       const back = query.get('back') || undefined;
-      return { page: 'settings', back: back?.startsWith(`${topics}/`) || back === topics || back === today ? back : undefined };
+      const result = query.get('connection');
+      const connection = result === 'connected' || result === 'failed' || result === 'cancelled' ? result : undefined;
+      return { page: 'settings', back: back?.startsWith(`${topics}/`) || back === topics || back === today ? back : undefined, connection };
     }
   }
   const match = /^#\/topics\/([^/]+)(?:\/skills\/([^/]+))?$/.exec(path);
@@ -96,13 +99,13 @@ function Problem({ children, retry, label = 'Try again' }: { children: ReactNode
   return <div className="notice error" role="alert"><span>{children}</span>{retry && <button type="button" className="text-button" onClick={retry}>{label}</button>}</div>;
 }
 
-function ConnectionPrompt({ back, text = 'Connect an OpenRouter key to start learning. Saved lessons and reviews still work without one.' }: { back: string; text?: string }) {
+function ConnectionPrompt({ back, text = 'Connect OpenRouter to start learning. Saved lessons and reviews still work without it.' }: { back: string; text?: string }) {
   return <aside className="notice connection"><span>{text}</span><a href={`${settings}?${new URLSearchParams({ back })}`}>Connect OpenRouter</a></aside>;
 }
 
 type Session =
   | { kind: 'loading'; label: string }
-  | { kind: 'guest'; problem?: string; signingIn?: boolean }
+  | { kind: 'guest'; problem?: string }
   | { kind: 'error'; problem: string; retry: () => void }
   | { kind: 'user'; home: AccountHome; version: number };
 
@@ -118,15 +121,19 @@ function App() {
     } catch (cause) {
       if (current !== version.current) return;
       if (cause instanceof ApiError && cause.status === 401) setSession({ kind: 'guest' });
+      else if (cause instanceof ApiError && cause.status === 403) setSession({ kind: 'guest', problem: 'Use your approved email address to sign in.' });
       else setSession({ kind: 'error', problem: describe(cause, 'Couldn’t open your study desk.'), retry: () => void loadSession() });
     }
+  }, []);
+  const expireSession = useCallback(() => {
+    ++version.current;
+    resetRoute();
+    setSession({ kind: 'guest', problem: 'Your session ended. Sign in to continue.' });
   }, []);
   useEffect(() => {
     void loadSession();
     const storage = (event: StorageEvent) => {
-      if (event.key !== authEvent) return;
-      resetRoute();
-      void loadSession();
+      if (event.key === authEvent) expireSession();
     };
     const show = (event: PageTransitionEvent) => {
       if (event.persisted) void loadSession();
@@ -137,12 +144,7 @@ function App() {
       window.removeEventListener('storage', storage);
       window.removeEventListener('pageshow', show);
     };
-  }, [loadSession]);
-  const expireSession = useCallback(() => {
-    ++version.current;
-    resetRoute();
-    setSession({ kind: 'guest', problem: 'Your session ended. Sign in to continue.' });
-  }, []);
+  }, [loadSession, expireSession]);
   const accountChanged = useCallback(() => {
     resetRoute();
     void loadSession();
@@ -162,41 +164,17 @@ function App() {
       throw cause;
     }
   }, [session, expireSession]);
-  async function signIn(invite: string) {
-    const current = ++version.current;
-    setSession({ kind: 'guest', signingIn: true });
-    try {
-      await request('/login', action('POST', { invite }));
-    } catch (cause) {
-      if (current === version.current) setSession({ kind: 'guest', problem: describe(cause, 'Couldn’t sign in. Try again.') });
-      return;
-    }
-    if (current !== version.current) return;
-    writeLocal(authEvent, crypto.randomUUID());
-    await loadSession();
-  }
-  async function signOut() {
-    const current = ++version.current;
-    resetRoute();
+  function signOut() {
+    ++version.current;
     setSession({ kind: 'loading', label: 'Signing out…' });
-    try {
-      await request('/logout', action('POST'));
-    } catch (cause) {
-      if (current !== version.current) return;
-      if (!(cause instanceof ApiError && cause.status === 401)) {
-        setSession({ kind: 'error', problem: describe(cause, 'Couldn’t confirm sign-out. Retry to finish signing out.'), retry: () => void signOut() });
-        return;
-      }
-    }
-    if (current !== version.current) return;
     writeLocal(authEvent, crypto.randomUUID());
-    setSession({ kind: 'guest' });
+    window.location.assign('/cdn-cgi/access/logout');
   }
   if (session.kind === 'user') return <Workspace key={session.version} initial={session.home} call={call} signOut={signOut} accountChanged={accountChanged} />;
   return <div className="guest-layout">
     <header className="shell masthead"><span className="wordmark"><span aria-hidden="true" className="mark" />Sneakstudy</span><span className="eyebrow">Private pilot</span></header>
     <main className="shell guest-main">
-      {session.kind === 'guest' ? <SignIn signIn={signIn} busy={!!session.signingIn} problem={session.problem} /> : <section className="panel guest-panel">
+      {session.kind === 'guest' ? <SignIn problem={session.problem} /> : <section className="panel guest-panel">
         <PageTitle label="Private study desk" title="Sneakstudy" />
         {session.kind === 'loading' ? <Status>{session.label}</Status> : <Problem retry={session.retry}>{session.problem}</Problem>}
       </section>}
@@ -204,20 +182,11 @@ function App() {
   </div>;
 }
 
-function SignIn({ signIn, busy, problem }: { signIn: (invite: string) => Promise<void>; busy: boolean; problem?: string }) {
-  const [invite, setInvite] = useState('');
-  function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (invite.trim() && !busy) void signIn(invite.trim());
-  }
+function SignIn({ problem }: { problem?: string }) {
   return <section className="panel guest-panel">
-    <PageTitle label="Private study desk" title="Sign in" detail="Enter your invite code to open your study desk." />
-    <form className="form-stack" onSubmit={submit}>
-      <label htmlFor="invite">Invite code</label>
-      <input id="invite" name="invite" type="password" value={invite} onChange={e => setInvite(e.target.value)} required autoComplete="off" disabled={busy} />
-      {problem && <Problem>{problem}</Problem>}
-      <button className="button primary" disabled={busy || !invite.trim()}>{busy ? 'Signing in…' : 'Sign in'}</button>
-    </form>
+    <PageTitle label="Private study desk" title="Sign in" detail="Use the one-time code sent to your approved email address." />
+    {problem && <Problem>{problem}</Problem>}
+    <a className="button primary" href="/">Continue to sign-in</a>
   </section>;
 }
 
@@ -231,7 +200,7 @@ function resumeFrom(key: string): Resume {
   return { skills: {} };
 }
 
-function Workspace({ initial, call, signOut, accountChanged }: { initial: AccountHome; call: Request; signOut: () => Promise<void>; accountChanged: () => void }) {
+function Workspace({ initial, call, signOut, accountChanged }: { initial: AccountHome; call: Request; signOut: () => void; accountChanged: () => void }) {
   const [home, setHome] = useState(initial);
   const [refreshingHome, setRefreshingHome] = useState(false);
   const [autoPlan, setAutoPlan] = useState<string | null>(null);
@@ -296,7 +265,7 @@ function Workspace({ initial, call, signOut, accountChanged }: { initial: Accoun
     case 'lesson': page = <LessonPage key={`${route.topicId}/${route.skillId}`} thread={route} source={route.source} connected={home.connected} call={call} markResume={markResume} />; break;
     case 'review': page = <ReviewPage key={route.topicId || ''} topicId={route.topicId} topic={home.topics.find(t => t.id === route.topicId)} call={call} queue={queue} refreshHome={refreshHome} />; break;
     case 'search': page = <SearchPage key={route.q} q={route.q} call={call} />; break;
-    case 'settings': page = <SettingsPage connected={home.connected} call={call} back={route.back} onProvider={updateProvider} signOut={signOut} />; break;
+    case 'settings': page = <SettingsPage connected={home.connected} call={call} back={route.back} connection={route.connection} onProvider={updateProvider} signOut={signOut} />; break;
     default: page = <><PageTitle label="Study desk" title="Page not found" detail="This link doesn’t point to a page on your study desk." /><a className="button secondary" href={today}>Back to Today</a></>;
   }
   return <>
@@ -499,7 +468,7 @@ function LessonPage({ thread, source, connected, call, markResume }: { thread: T
     {lesson.pollError && <Problem retry={lesson.retryPoll} label="Check progress">{lesson.pollError}</Problem>}
     {operation.error && <Problem retry={connected && prior ? () => sendTurn(prior) : undefined} label="Retry turn">{operation.error}</Problem>}
     {value.turn?.status === 'failed' && !operation.error && !busy && <Problem retry={connected && prior ? () => sendTurn({ ...prior, id: crypto.randomUUID() }) : undefined} label="Retry turn">{value.turn.error || 'The tutor couldn’t finish this turn.'}</Problem>}
-    {!connected && <ConnectionPrompt back={lessonUrl(thread, source)} text="Connect an OpenRouter key to continue with the tutor. Lesson history and saved reviews are still available." />}
+    {!connected && <ConnectionPrompt back={lessonUrl(thread, source)} text="Connect OpenRouter to continue with the tutor. Lesson history and saved reviews are still available." />}
     {connected && !operation.error && (!started ? !busy && <section className="panel featured" aria-labelledby="placement-heading">
       <h2 id="placement-heading">Start where you are</h2>
       <p>Try a few short placement questions, or skip straight to the lesson.</p>
@@ -639,23 +608,28 @@ function SearchPage({ q, call }: { q: string; call: Request }) {
   </>;
 }
 
-function SettingsPage({ connected, call, back, onProvider, signOut }: { connected: boolean; call: Request; back?: string; onProvider: (connected: boolean) => void; signOut: () => Promise<void> }) {
-  const [key, setKey] = useState('');
+function SettingsPage({ connected, call, back, connection, onProvider, signOut }: { connected: boolean; call: Request; back?: string; connection?: ConnectionResult; onProvider: (connected: boolean) => void; signOut: () => void }) {
   const [busy, setBusy] = useState<'connect' | 'remove' | null>(null);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   async function change(remove: boolean) {
-    if (busy || (!remove && !key.trim())) return;
+    if (busy) return;
     setBusy(remove ? 'remove' : 'connect');
     setError('');
     setNotice('');
     try {
-      await call('/provider', remove ? action('DELETE') : action('PUT', { key: key.trim() }));
-      onProvider(!remove);
-      setKey('');
-      setNotice(remove ? 'OpenRouter key removed.' : connected ? 'OpenRouter key replaced.' : 'OpenRouter key connected.');
+      if (remove) {
+        await call('/provider', action('DELETE'));
+        onProvider(false);
+        setNotice('OpenRouter disconnected.');
+        window.history.replaceState(null, '', back ? `${settings}?${new URLSearchParams({ back })}` : settings);
+        window.dispatchEvent(new HashChangeEvent('hashchange'));
+      } else {
+        const { url } = await call<{ url: string }>('/provider/authorize', action('POST', { back }));
+        window.location.assign(url);
+      }
     } catch (cause) {
-      setError(describe(cause, 'Couldn’t update your OpenRouter key. Try again.'));
+      setError(describe(cause, 'Couldn’t update your OpenRouter connection. Try again.'));
     } finally {
       setBusy(null);
     }
@@ -663,21 +637,24 @@ function SettingsPage({ connected, call, back, onProvider, signOut }: { connecte
   return <>
     <PageTitle label="Study desk" title="Settings" />
     <section className="panel" aria-labelledby="provider-heading">
-      <div className="settings-heading"><h2 id="provider-heading">OpenRouter</h2><span className={`badge ${connected ? 'level-independent' : ''}`}>{connected ? 'Key connected' : 'No key connected'}</span></div>
-      <p>New plans and tutor replies use your OpenRouter key. You can read saved lessons, search, and review without it.</p>
-      <form className="form-stack" onSubmit={event => { event.preventDefault(); void change(false); }}>
-        <label htmlFor="provider-key">{connected ? 'New OpenRouter key' : 'OpenRouter key'}</label>
-        <div className="field-row"><input id="provider-key" type="password" autoComplete="off" spellCheck={false} value={key} onChange={e => setKey(e.target.value)} disabled={!!busy} required /><button className="button primary" disabled={!!busy || !key.trim()}>{busy === 'connect' ? 'Saving key…' : connected ? 'Replace key' : 'Connect key'}</button></div>
-      </form>
-      {connected && <div className="remove-row"><button className="text-button" disabled={!!busy} onClick={() => void change(true)}>{busy === 'remove' ? 'Removing key…' : 'Remove key'}</button></div>}
+      <div className="settings-heading"><h2 id="provider-heading">OpenRouter</h2><span className={`badge ${connected ? 'level-independent' : ''}`}>{connected ? 'Connected' : 'Not connected'}</span></div>
+      <p>Authorize Sneakstudy on OpenRouter to use your credits for new lessons. Search and saved reviews work without a connection.</p>
+      <div className="actions">
+        <button className="button primary" disabled={!!busy} onClick={() => void change(false)}>{busy === 'connect' ? 'Opening OpenRouter…' : connected ? 'Reconnect OpenRouter' : 'Connect OpenRouter'}</button>
+        {connected && <button className="button secondary" disabled={!!busy} onClick={() => void change(true)}>{busy === 'remove' ? 'Disconnecting…' : 'Disconnect'}</button>}
+      </div>
       {notice && <div className="notice" role="status">{notice}</div>}
+      {!notice && connection === 'connected' && connected && <div className="notice" role="status">OpenRouter connected.</div>}
+      {!notice && connection === 'cancelled' && <div className="notice" role="status">OpenRouter authorization was cancelled.</div>}
+      {!notice && connection === 'failed' && <Problem>Couldn’t connect OpenRouter. Start a new authorization and try again.</Problem>}
+      {connected && <p className="muted">Disconnecting removes the key here. You can revoke it on <a href="https://openrouter.ai/settings/keys" rel="noreferrer">OpenRouter</a>.</p>}
       {error && <Problem>{error}</Problem>}
       {back && <a className="done-link" href={back}>Back to studying</a>}
     </section>
     <section className="panel" aria-labelledby="account-heading">
       <h2 id="account-heading">Session</h2>
       <p>Sign out when you’re done on this device.</p>
-      <button className="button secondary" onClick={() => void signOut()}>Sign out</button>
+      <button className="button secondary" onClick={signOut}>Sign out</button>
     </section>
   </>;
 }

@@ -40,14 +40,18 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          PILOT_INVITES: ${{ secrets.SNEAKSTUDY_PILOT_INVITES }}
+          ACCESS_ISSUER: ${{ vars.SNEAKSTUDY_ACCESS_ISSUER }}
+          ACCESS_AUDIENCE: ${{ vars.SNEAKSTUDY_ACCESS_AUDIENCE }}
+          ACCESS_EMAIL: ${{ secrets.SNEAKSTUDY_ACCESS_EMAIL }}
           CREDENTIAL_KEY: ${{ secrets.SNEAKSTUDY_PILOT_CREDENTIAL_KEY }}
         run: |
           set -euo pipefail
-          : "${PILOT_INVITES:?Configure the pilot invites secret}"
+          : "${ACCESS_ISSUER:?Configure the pilot Access issuer}"
+          : "${ACCESS_AUDIENCE:?Configure the pilot Access audience}"
+          : "${ACCESS_EMAIL:?Configure the pilot Access email}"
           : "${CREDENTIAL_KEY:?Configure the pilot encryption secret}"
           umask 077
           secrets_file=$(mktemp)
           trap 'rm -f "$secrets_file"' EXIT
-          node -e 'process.stdout.write(JSON.stringify({PILOT_INVITES: process.env.PILOT_INVITES, CREDENTIAL_KEY: process.env.CREDENTIAL_KEY}))' > "$secrets_file"
+          node -e 'const {ACCESS_ISSUER, ACCESS_AUDIENCE, ACCESS_EMAIL, CREDENTIAL_KEY} = process.env; process.stdout.write(JSON.stringify({ACCESS_ISSUER, ACCESS_AUDIENCE, ACCESS_EMAIL, CREDENTIAL_KEY}))' > "$secrets_file"
           pnpm exec wrangler deploy --minify --secrets-file "$secrets_file"

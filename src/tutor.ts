@@ -21,7 +21,7 @@ const MODEL: Model<'openai-completions'> = {
 };
 const UUID = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i;
 const JOB_PREFIX = 'sneakstudy-tutor:';
-const PROVIDER_FAILURE = 'The tutor couldn’t finish. Check your OpenRouter key and credits, then try again.';
+const PROVIDER_FAILURE = 'The tutor couldn’t finish. Check your OpenRouter credits or reconnect in Settings, then try again.';
 const RESPONSE_FAILURE = 'The tutor’s reply wasn’t usable. Please try again.';
 const JOB_FAILURE = 'The tutor couldn’t finish. Please try again.';
 

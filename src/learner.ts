@@ -1,6 +1,5 @@
 import { DurableObject } from 'cloudflare:workers';
 import { z } from 'zod';
-import { sessionCookie, Sessions } from './auth';
 import { ApiError, json, readJson } from './http';
 import { Memory } from './memory';
 import { ProviderCredential } from './provider';
@@ -10,11 +9,11 @@ import { Tutor, TutorError } from './tutor';
 export interface Env {
   LEARNER: DurableObjectNamespace<Learner>;
   ASSETS: Fetcher;
-  PILOT_INVITES?: string;
+  ACCESS_ISSUER?: string;
+  ACCESS_AUDIENCE?: string;
+  ACCESS_EMAIL?: string;
   CREDENTIAL_KEY?: string;
 }
-
-export const sessionHeader = 'x-sneakstudy-session';
 
 const id = z.uuid();
 const topicBody = z.object({ name: z.string().trim().min(2).max(80) });
@@ -25,10 +24,9 @@ const turnBody = z.discriminatedUnion('kind', [
   z.object({ id, kind: z.enum(['hint', 'tell', 'easier', 'harder']) }),
 ]);
 const ratingBody = z.object({ id, cardId: id, revision: z.int().nonnegative(), rating: z.enum(['again', 'hard', 'good']) });
-const providerBody = z.object({ key: z.string().trim().regex(/^sk-or-[A-Za-z0-9_-]{24,250}$/) });
+const providerBody = z.object({ back: z.string().max(512).optional() });
 
 export class Learner extends DurableObject<Env> {
-  private readonly sessions = new Sessions(this.ctx.storage.sql);
   private readonly memory = new Memory(this.ctx.storage);
   private readonly credential = new ProviderCredential(this.ctx.storage, this.env.CREDENTIAL_KEY, this.ctx.id.toString());
   private readonly tutor = new Tutor(this, this.ctx.storage, {
@@ -37,23 +35,13 @@ export class Learner extends DurableObject<Env> {
     indexLesson: (source) => this.memory.indexLesson(source),
   });
 
-  issueSession() {
-    return this.sessions.issue();
-  }
-
   override async fetch(request: Request): Promise<Response> {
-    const token = request.headers.get(sessionHeader);
-    if (!token || !this.sessions.has(token)) return json({ error: 'Sign in to Sneakstudy.' }, 401);
     const url = new URL(request.url);
     const method = request.method;
     const parts = url.pathname.split('/').slice(2);
     const [resource, resourceId, action, itemId] = parts;
     const top = parts.length === 1;
     try {
-      if (top && resource === 'logout' && method === 'POST') {
-        this.sessions.revoke(token);
-        return json({ ok: true }, 200, sessionCookie(url, ''));
-      }
       if (top && resource === 'home' && method === 'GET') {
         return json({
           account: this.ctx.id.toString(),
@@ -62,13 +50,15 @@ export class Learner extends DurableObject<Env> {
           connected: await this.credential.connected(),
         } satisfies Home);
       }
-      if (top && resource === 'provider') {
-        if (method === 'PUT') {
-          const { key } = await readJson(request, providerBody);
-          await this.credential.connect(key);
-          return json({ ok: true });
+      if (resource === 'provider') {
+        if (parts.length === 2 && resourceId === 'authorize' && method === 'POST') {
+          const { back } = await readJson(request, providerBody);
+          return await this.credential.authorize(request, back);
         }
-        if (method === 'DELETE') {
+        if (parts.length === 2 && resourceId === 'callback' && method === 'GET') {
+          return await this.credential.callback(request);
+        }
+        if (top && method === 'DELETE') {
           await this.credential.disconnect();
           return json({ ok: true });
         }

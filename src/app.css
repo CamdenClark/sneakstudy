@@ -93,7 +93,6 @@ h2 { font-size: clamp(1.55rem, 3.7vw, 2.15rem); }
 input, textarea { width: 100%; min-width: 0; min-height: 2.75rem; padding: .52rem .7rem; border: 1px solid var(--line); border-radius: .3rem; background: var(--paper); color: var(--ink); }
 textarea { resize: vertical; }
 input::placeholder, textarea::placeholder { color: var(--muted); opacity: .86; }
-.remove-row { margin-top: .15rem; }
 .suggestions:empty { display: none; }
 
 .notice { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: .15rem .8rem; margin-bottom: .72rem; padding: .58rem .75rem; border: 1px solid var(--line); border-radius: .3rem; background: var(--tint); color: var(--ink); font-size: .875rem; }
