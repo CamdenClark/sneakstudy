@@ -127,6 +127,13 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: .86; }
 .reply-panel .help-actions { margin-top: 1rem; padding-top: .8rem; border-top: 1px solid var(--line); }
 .saved-panel { margin-top: .85rem; }
 
+.assessment { max-width: 38rem; }
+.assessment > h2 + p, .assessment > .actions, .assessment > .notice, .assessment > .button { margin-top: .75rem; }
+.assessment-progress { margin-bottom: .45rem; color: var(--muted); font-size: .875rem; }
+.assessment-heading:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+.assessment-options { display: grid; gap: .45rem; margin-block: 1rem; }
+.assessment-options .button { width: 100%; justify-content: flex-start; color: var(--ink); font-weight: 500; text-align: left; overflow-wrap: anywhere; }
+
 .review-card .question { margin-block: .58rem .75rem; font-size: clamp(1.75rem, 5vw, 2.6rem); line-height: 1.16; }
 .review-card .question:focus, .review-card ~ .panel > h2:focus { outline: none; }
 .revealed { margin-top: 1rem; padding: .85rem; border: 1px solid var(--line); border-radius: .3rem; background: var(--tint); }

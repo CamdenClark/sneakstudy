@@ -144,11 +144,12 @@ test('only the allowed email can use the API with an authentic, current Access t
   const [header, payload, signature] = allowedJWT.split('.');
   const tampered = `${header}.${payload}.${signature[0] === 'z' ? 'y' : 'z'}${signature.slice(1)}`;
   await browser(worker, tampered).request('/home', { status: 403 });
-  await client.request('/topics', { method: 'POST', body: { name: 'Operating systems' }, headers: { origin: 'https://other.example' }, status: 403 });
+  const topic = { id: crypto.randomUUID(), name: 'Operating systems' };
+  await client.request('/topics', { method: 'POST', body: topic, headers: { origin: 'https://other.example' }, status: 403 });
   await client.request('/login', { method: 'POST', body: { invite: 'old-invite' }, status: 404 });
-  const created = await client.request('/topics', { method: 'POST', body: { name: 'Operating systems' }, status: 201 });
-  assert.deepEqual((await client.request('/home')).topics, [created]);
-  await stranger.request(`/topics/${created.id}`, { status: 403 });
+  await client.request('/topics', { method: 'POST', body: topic, status: 400 });
+  assert.deepEqual((await client.request('/home')).topics, []);
+  await stranger.request(`/topics/${topic.id}`, { status: 403 });
 });
 
 test('an unconfigured deployment does not open the learner API', async (t) => {
@@ -166,6 +167,11 @@ function callbackPath(auth, code, state = auth.searchParams.get('state')) {
   if (code !== null) callback.searchParams.set('code', code);
   if (state !== null) callback.searchParams.set('state', state);
   return `${callback.pathname.slice('/api'.length)}${callback.search}`;
+}
+
+async function connectFixture(client) {
+  const auth = await beginOAuth(client);
+  assert.match((await client.request(callbackPath(auth, 'accepted'), { status: 303 })).redirect, /connection=connected/);
 }
 
 test('OpenRouter exchanges only a matching PKCE callback and rejects replays and cancelled connections', async (t) => {
@@ -229,6 +235,79 @@ test('disconnect wins against an in-flight OpenRouter callback', async (t) => {
   assert.equal((await client.request('/home')).connected, false);
 });
 
+test('topic creation starts its map without a view and placement advances through saved choices', async (t) => {
+  const questions = [
+    { question: 'Which resource does virtual memory give each process a private view of?', options: ['Address space', 'CPU time slice', 'Disk queue', 'Network port'], correct: 0 },
+    { question: 'What translates a virtual page number into a physical frame?', options: ['A run queue', 'A page table', 'A stack frame', 'A file handle'], correct: 1 },
+    { question: 'What happens when a process writes to a still-shared copy-on-write page?', options: ['The parent is restarted', 'Both mappings immediately change', 'The writer gets a private page', 'The write accesses the filesystem'], correct: 2 },
+  ];
+  const replies = [
+    { skills: ['Virtual memory', 'Scheduling'] },
+    { questions },
+    { text: '', question: 'Why can two processes use the same virtual address?', assessment: null, card: null },
+  ];
+  const planStarted = Promise.withResolvers();
+  const upstream = openRouter(replies);
+  let modelCalls = 0;
+  const worker = await openPilot(t, (request) => {
+    if (new URL(request.url).pathname === '/api/v1/chat/completions' && ++modelCalls === 1) planStarted.resolve();
+    return upstream(request);
+  });
+  const client = browser(worker);
+  await connectFixture(client);
+  const create = { id: crypto.randomUUID(), name: 'Operating systems' };
+  const topic = await client.request('/topics', { method: 'POST', body: create, status: 201 });
+  await Promise.race([planStarted.promise, delay(4000, undefined, { ref: false }).then(() => assert.fail('Topic generation did not start until opening the topic'))]);
+  assert.deepEqual(await client.request('/topics', { method: 'POST', body: create, status: 201 }), topic);
+  await client.request('/topics', { method: 'POST', body: { ...create, name: 'Probability' }, status: 409 });
+  assert.deepEqual((await client.request('/home')).topics, [topic]);
+  const topicPath = `/topics/${topic.id}`;
+  const plan = await completed(client, topicPath, 'plan', await client.request(topicPath));
+  assert.deepEqual(plan.skills.map((skill) => skill.name), ['Virtual memory', 'Scheduling']);
+  const lessonPath = `${topicPath}/skills/${plan.skills[0].id}`;
+  const start = { id: crypto.randomUUID(), kind: 'start', placement: true };
+  const first = (await completed(client, lessonPath, 'turn', await client.request(lessonPath, { method: 'POST', body: start }))).placement;
+  assert.equal(first.status, 'active');
+  assert.equal(first.number, 1);
+  assert.equal(first.total, 3);
+  assert.equal(first.question.options.length, 4);
+  assert.equal('correct' in first.question, false);
+  assert.equal('correct' in first, false);
+  for (const input of [{ kind: 'answer', text: 'Test' }, { kind: 'hint' }, { kind: 'tell' }]) {
+    await client.request(lessonPath, { method: 'POST', body: { id: crypto.randomUUID(), ...input }, status: 409 });
+  }
+  for (const kind of ['easier', 'harder']) {
+    await client.request(lessonPath, { method: 'POST', body: { id: crypto.randomUUID(), kind }, status: 400 });
+  }
+
+  const choice = (question, label) => {
+    const option = question.options.indexOf(label);
+    assert.ok(option >= 0, `Missing choice: ${label}`);
+    return { id: crypto.randomUUID(), kind: 'choice', questionId: question.id, option };
+  };
+  await client.request('/provider', { method: 'DELETE' });
+  const answer = choice(first.question, 'Address space');
+  const next = (await client.request(lessonPath, { method: 'POST', body: answer })).placement;
+  assert.equal(next.number, 2);
+  await worker.unsafeEvictDurableObject('sneakstudy-test', 'Learner', { name: 'camden' });
+  assert.deepEqual((await client.request(lessonPath)).placement, next);
+  assert.deepEqual((await client.request(lessonPath, { method: 'POST', body: answer })).placement, next);
+  await client.request(lessonPath, { method: 'POST', body: { ...answer, id: crypto.randomUUID() }, status: 409 });
+  const last = (await client.request(lessonPath, { method: 'POST', body: choice(next.question, 'A run queue') })).placement;
+  assert.equal(last.number, 3);
+  const summary = await client.request(lessonPath, { method: 'POST', body: choice(last.question, 'The writer gets a private page') });
+  assert.deepEqual(summary.placement, { status: 'complete', correct: 2, total: 3 });
+  assert.equal(summary.started, false);
+  assert.equal(modelCalls, 2, 'Choices do not wait for a tutor turn');
+  assert.equal((await client.request(topicPath)).skills[0].level, 'Unassessed');
+  await connectFixture(client);
+  const practiceStart = { id: crypto.randomUUID(), kind: 'start', placement: false };
+  const practice = await completed(client, lessonPath, 'turn', await client.request(lessonPath, { method: 'POST', body: practiceStart }));
+  assert.equal(practice.started, true);
+  assert.equal(practice.placement, null);
+  assert.match(practice.messages.at(-1).text, /same virtual address/);
+});
+
 test('learn, find the original explanation, and review after disconnecting the model', async (t) => {
   const reply = 'A write to a shared copy-on-write page faults. The kernel gives the writer a private page.';
   const learnerAnswer = 'The write traps so the child can use a private copy of the page.';
@@ -251,12 +330,10 @@ test('learn, find the original explanation, and review after disconnecting the m
   const worker = await openPilot(t, openRouter(responses));
   const client = browser(worker);
   const outsider = browser(worker, rejectedJWT);
-  const auth = await beginOAuth(client);
-  assert.match((await client.request(callbackPath(auth, 'accepted'), { status: 303 })).redirect, /connection=connected/);
-  const topic = await client.request('/topics', { method: 'POST', body: { name: 'Operating systems' }, status: 201 });
+  await connectFixture(client);
+  const topic = await client.request('/topics', { method: 'POST', body: { id: crypto.randomUUID(), name: 'Operating systems' }, status: 201 });
   const topicPath = `/topics/${topic.id}`;
-  const planInput = { id: crypto.randomUUID() };
-  const plan = await completed(client, topicPath, 'plan', await client.request(`${topicPath}/plan`, { method: 'POST', body: planInput }));
+  const plan = await completed(client, topicPath, 'plan', await client.request(topicPath));
   assert.deepEqual(plan.skills.map((skill) => skill.name), ['Virtual memory', 'Scheduling']);
   const skill = plan.skills[0];
   const lessonPath = `${topicPath}/skills/${skill.id}`;

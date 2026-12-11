@@ -16,12 +16,13 @@ export interface Env {
 }
 
 const id = z.uuid();
-const topicBody = z.object({ name: z.string().trim().min(2).max(80) });
+const topicBody = z.object({ id, name: z.string().trim().min(2).max(80) });
 const planBody = z.object({ id });
 const turnBody = z.discriminatedUnion('kind', [
   z.object({ id, kind: z.literal('start'), placement: z.boolean() }),
+  z.object({ id, kind: z.literal('choice'), questionId: id, option: z.int().min(0).max(3) }),
   z.object({ id, kind: z.literal('answer'), text: z.string().trim().min(1).max(3000) }),
-  z.object({ id, kind: z.enum(['hint', 'tell', 'easier', 'harder']) }),
+  z.object({ id, kind: z.enum(['hint', 'tell']) }),
 ]);
 const ratingBody = z.object({ id, cardId: id, revision: z.int().nonnegative(), rating: z.enum(['again', 'hard', 'good']) });
 const providerBody = z.object({ back: z.string().max(512).optional() });
@@ -65,8 +66,8 @@ export class Learner extends DurableObject<Env> {
       }
       if (resource === 'topics') {
         if (top && method === 'POST') {
-          const { name } = await readJson(request, topicBody);
-          return json(this.tutor.createTopic(name), 201);
+          const { name, id } = await readJson(request, topicBody);
+          return json(await this.tutor.createTopic(name, id), 201);
         }
         if (parts.length === 2 && method === 'GET') return json(await this.tutor.getTopic(resourceId));
         if (parts.length === 3 && action === 'plan' && method === 'POST') {

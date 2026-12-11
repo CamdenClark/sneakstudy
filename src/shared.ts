@@ -28,16 +28,23 @@ export interface Message {
   text: string;
 }
 
+export type PlacementAssessment =
+  | { status: 'active'; number: number; total: number; question: { id: string; text: string; options: string[] } }
+  | { status: 'complete'; correct: number; total: number };
+
 export interface Lesson {
   messages: Message[];
   turn: Job | null;
   saved: { id: string; prompt: string }[];
+  started: boolean;
+  placement: PlacementAssessment | null;
 }
 
 export type TurnInput = { id: string } & (
   | { kind: 'start'; placement: boolean }
+  | { kind: 'choice'; questionId: string; option: number }
   | { kind: 'answer'; text: string }
-  | { kind: 'hint' | 'tell' | 'easier' | 'harder' }
+  | { kind: 'hint' | 'tell' }
 );
 
 export interface Home {
