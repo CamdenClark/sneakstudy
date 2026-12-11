@@ -57,13 +57,15 @@ const publishPreparation = defineTool({
   name: 'publish_lesson_draft', description: 'Publish one lesson opening per concept, in diagnostic order.', parameters: preparation, replay: 'safe',
   execute: (value, api, context) => publish({ kind: 'preparation', value }, api, context),
 });
+// Keep this registered for durable tool tasks admitted by older deployments.
+// New lesson conversations never offer it to the model.
 const publishLesson = defineTool({
   name: 'publish_tutor_turn', description: 'Publish the visible tutor reply and any proposed evidence or review card.', parameters: lesson, replay: 'safe',
   execute: (value, api, context) => publish({ kind: 'lesson', value }, api, context),
 });
 
 export const tutorTools = {
-  plan: publishPlan, diagnostic: publishDiagnostic, preparation: publishPreparation, lesson: publishLesson,
+  plan: publishPlan, diagnostic: publishDiagnostic, preparation: publishPreparation,
 };
 export const tutorArtifacts = defineExtension({
   name: 'sneakstudy.tutor-artifacts', tools: [publishPlan, publishDiagnostic, publishPreparation, publishLesson],

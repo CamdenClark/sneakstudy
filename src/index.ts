@@ -3,6 +3,7 @@ import { ApiError, json } from './http';
 import { Learner, type Env } from './learner';
 
 export { Learner };
+export { DreamWorkflow } from './dream';
 
 export default {
   async fetch(request, env) {

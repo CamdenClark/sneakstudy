@@ -14,6 +14,7 @@ export interface Skill {
   level: SkillLevel;
   diagnostic: DiagnosticStatus;
   started: boolean;
+  nextFocus?: string;
 }
 
 export interface Job {
@@ -25,6 +26,7 @@ export interface Job {
 export interface TopicDetail extends Topic {
   skills: Skill[];
   plan: Job | null;
+  nextFocus?: string;
 }
 
 export interface Message {

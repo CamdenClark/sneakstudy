@@ -3,7 +3,7 @@ import type { FormEvent, ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Diagnostic, DiagnosticInput, Home, Lesson, Rating, ReviewCard, SearchHit, Skill, Topic, TopicDetail, TurnInput } from './shared';
 import { TUTOR_MODEL_NAME } from './shared';
-import { action, ApiError, describe, readLocal, request, SessionChanged, useOnline, useOperation, useRatingQueue, useResource, useWork, writeLocal } from './ui-state';
+import { action, ApiError, describe, readLocal, request, SessionChanged, useOnline, useOperation, useRatingQueue, useResource, useTurnStream, useWork, writeLocal } from './ui-state';
 import type { RatingQueue, Request } from './ui-state';
 import './app.css';
 
@@ -470,6 +470,7 @@ function TopicPage({ topicId, connected, call, resume, created }: { topicId: str
           <div className="skill-name">
             <a className="row-title" href={skillUrl(topicId, skill)}>{skill.name}</a>
             {skill.id === recommended?.id && <span className="muted recommended">Recommended next</span>}
+            {skill.nextFocus && <p className="next-focus">Next focus: {skill.nextFocus}</p>}
           </div>
           <div className="skill-badges">
             <span className={`badge diagnostic-${skill.diagnostic}`}>{diagnosticLabel[skill.diagnostic]}</span>
@@ -600,6 +601,9 @@ function LessonPage({ thread, source, autoStart, connected, call, markResume }: 
   const operation = useConflictOperation<TurnInput, Lesson>(call, path, accept);
   const { value } = lesson;
   const started = value?.started ?? false;
+  const turn = value?.turn;
+  const pendingTurn = turn?.status === 'pending' && !value?.messages.some(message => message.id === `${turn.id}:tutor`) ? turn.id : null;
+  const liveText = useTurnStream(path, pendingTurn, lesson.retryPoll);
   const prep = value?.preparation?.status;
   const busy = operation.sending || lesson.waiting;
   const skill = info.value?.skills.find(item => item.id === skillId);
@@ -642,6 +646,7 @@ function LessonPage({ thread, source, autoStart, connected, call, markResume }: 
   const failed = value.turn?.status === 'failed' && !error && !busy;
   const retry = conflict ? () => window.location.reload() : prior && (prior.kind === 'start' ? canStart : connected) ? () => void send(prior) : undefined;
   const title = <PageTitle label="Lesson" title={skill.name} />;
+  const focus = skill.nextFocus && <p className="next-focus lesson-focus">Next focus: {skill.nextFocus}</p>;
   const back = <a className="back-link" href={topicUrl(topicId)}>← {info.value?.name || 'Topic map'}</a>;
   const connect = <ConnectionPrompt back={lessonUrl(thread, source, autoStart)} text={started
     ? 'Connect OpenRouter to continue with the tutor. Lesson history and saved reviews are still available.'
@@ -652,6 +657,10 @@ function LessonPage({ thread, source, autoStart, connected, call, markResume }: 
       <div className="message-text">{message.text}</div>
     </li>)}
   </ol>;
+  const live = liveText && <article className="message tutor live-reply" aria-label="Tutor response in progress">
+    <p className="eyebrow">Tutor</p>
+    <div className="message-text">{liveText}</div>
+  </article>;
   const saved = showHistory && (started || value.saved.length > 0) && <section className="panel saved-panel" aria-labelledby="saved-heading">
     <h2 id="saved-heading">Saved for review</h2>
     {value.saved.length === 0 ? <p className="muted">No prompts saved yet. They’ll appear here as you cover ideas worth revisiting.</p> : <ul className="plain-list saved-list">{value.saved.map(item => <li id={`saved-${item.id}`} tabIndex={-1} key={item.id}>
@@ -673,12 +682,16 @@ function LessonPage({ thread, source, autoStart, connected, call, markResume }: 
     <PageTitle label="Lesson history" title={skill.name} />
     {missing}
     {history}
+    {pendingTurn && <Status>Starting lesson…</Status>}
+    {live}
+    {errors}
     {saved}
     <a className="button secondary" href={lessonUrl(thread)}>Open lesson</a>
   </>;
   if (!started) return <>
     {back}
     {title}
+    {focus}
     {errors}
     {passed ? <section className="panel featured">
       <h2>Passed</h2>
@@ -691,14 +704,17 @@ function LessonPage({ thread, source, autoStart, connected, call, markResume }: 
         {autoStart && prep === 'failed' && <p className="muted">The tutor couldn’t prepare an opening in advance, but can still start your lesson.</p>}
         <div className="actions"><button type="button" className="button primary" onClick={() => void send({ id: crypto.randomUUID(), kind: 'start' })}>Start lesson</button></div>
       </section>}
+      {live}
     </>}
   </>;
   return <>
     {back}
     {title}
+    {focus}
     {missing}
     {history}
     {busy && <Status>The tutor is working…</Status>}
+    {live}
     {errors}
     {!connected ? connect : !error && <section className="panel reply-panel" aria-labelledby="reply-heading">
       <h2 id="reply-heading">Your turn</h2>

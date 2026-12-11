@@ -44,7 +44,7 @@ const diagnostics = {
   ],
 };
 
-async function openPilot(t, outboundService, configured = true) {
+async function openPilot(t, outboundService, configured = true, dreamIdleMs = '45000') {
   const worker = new Miniflare({
     unsafeInspectDurableObjects: true,
     workers: [{
@@ -56,9 +56,14 @@ async function openPilot(t, outboundService, configured = true) {
         },
         compatibilityDate: '2026-12-10',
         compatibilityFlags: ['nodejs_compat'],
-        exports: { Learner: { type: 'durable-object', storage: 'sqlite' } },
+        exports: {
+          Learner: { type: 'durable-object', storage: 'sqlite' },
+          DreamWorkflow: { type: 'workflow', name: 'sneakstudy-dream' },
+        },
         env: {
           LEARNER: { type: 'durable-object', worker: 'sneakstudy-test', exportName: 'Learner' },
+          DREAM: { type: 'workflow', name: 'sneakstudy-dream', worker: 'sneakstudy-test', exportName: 'DreamWorkflow' },
+          DREAM_IDLE_MS: { type: 'text', value: dreamIdleMs },
           ...(configured ? {
             ACCESS_ISSUER: { type: 'text', value: issuer },
             ACCESS_AUDIENCE: { type: 'text', value: audience },
@@ -82,6 +87,11 @@ function browser(worker, jwt = allowedJWT) {
   let cookie = '';
   return {
     get cookie() { return cookie; },
+    stream(path, signal = AbortSignal.timeout(8000)) {
+      return worker.dispatchFetch(`${origin}/api${path}`, {
+        headers: { [jwtHeader]: jwt, accept: 'text/event-stream' }, signal, redirect: 'manual',
+      });
+    },
     async request(path, { method = 'GET', body, headers = {}, status = 200 } = {}) {
       const response = await worker.dispatchFetch(`${origin}/api${path}`, {
         method,
@@ -137,30 +147,44 @@ function openRouter(respond = () => undefined, exchange = () => Response.json({ 
     assert.equal(body.response_format, undefined);
     const user = body.messages.findLast(({ role }) => role === 'user');
     const text = typeof user?.content === 'string' ? user.content : user?.content.map(({ text }) => text).join('');
-    const payload = JSON.parse(text);
-    const expectedTool = payload.action ? 'publish_tutor_turn' : payload.questions ? 'publish_lesson_draft'
-      : payload.skill ? 'publish_diagnostic' : 'publish_skill_map';
-    assert.deepEqual(body.tools.map(({ type, function: { name } }) => ({ type, name })), [
-      { type: 'function', name: expectedTool },
-    ]);
-    assert.deepEqual(body.tool_choice, { type: 'function', function: { name: expectedTool } });
-    const next = await respond(payload);
-    assert.ok(next, 'unexpected provider call');
+    let payload;
+    try { payload = JSON.parse(text); } catch { /* Native user turns are prose. */ }
+    const expectedTool = payload?.turns ? 'publish_study_adjustments'
+      : payload?.action || !payload?.topic ? undefined
+        : payload.questions ? 'publish_lesson_draft'
+          : payload.skill ? 'publish_diagnostic' : 'publish_skill_map';
+    const tools = (body.tools ?? []).map(({ type, function: { name } }) => ({ type, name }));
+    assert.deepEqual(tools, expectedTool ? [{ type: 'function', name: expectedTool }] : []);
+    assert.deepEqual(body.tool_choice, expectedTool ? { type: 'function', function: { name: expectedTool } } : undefined);
+    const next = await respond(payload ?? { input: text }, body.messages);
+    assert.ok(next !== undefined, 'unexpected provider call');
     const chunk = { id: 'chatcmpl-local', object: 'chat.completion.chunk', created: 1, model };
-    const proseOnly = typeof next === 'string';
-    const delta = proseOnly ? { role: 'assistant', content: next } : {
-      role: 'assistant',
+    const encoder = new TextEncoder();
+    const tool = expectedTool && typeof next !== 'string' && !Array.isArray(next);
+    const parts = tool ? [{ role: 'assistant',
       tool_calls: [{ index: 0, id: 'call_' + crypto.randomUUID().replaceAll('-', ''), type: 'function',
         function: { name: expectedTool, arguments: JSON.stringify(next) } }],
-    };
-    const frames = [
-      { ...chunk, choices: [{ index: 0, delta, finish_reason: null }] },
-      { ...chunk, choices: [{ index: 0, delta: {}, finish_reason: proseOnly ? 'stop' : 'tool_calls' }],
-        usage: { prompt_tokens: 30, completion_tokens: 15, total_tokens: 45 } },
-    ];
-    return new Response(`${frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join('')}data: [DONE]\n\n`, {
-      headers: { 'content-type': 'text/event-stream' },
-    });
+    }] : Array.isArray(next) ? next : [next];
+    async function* frames() {
+      for (const part of parts) {
+        const content = await part;
+        const delta = typeof content === 'string' ? { role: 'assistant', content } : content;
+        yield { ...chunk, choices: [{ index: 0, delta, finish_reason: null }] };
+      }
+      yield { ...chunk, choices: [{ index: 0, delta: {}, finish_reason: tool ? 'tool_calls' : 'stop' }],
+        usage: { prompt_tokens: 30, completion_tokens: 15, total_tokens: 45 } };
+    }
+    const stream = frames();
+    return new Response(new ReadableStream({
+      async pull(controller) {
+        const frame = await stream.next();
+        if (frame.done) {
+          controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+          controller.close();
+        } else controller.enqueue(encoder.encode(`data: ${JSON.stringify(frame.value)}\n\n`));
+      },
+      cancel() { void stream.return(); },
+    }), { headers: { 'content-type': 'text/event-stream' } });
   };
 }
 
@@ -285,7 +309,7 @@ test('maps eagerly queue diagnostics, passing clears a skill, and a miss opens i
     if (!skill) return { skills: Object.keys(diagnostics) };
     if (action) {
       directStarts++;
-      return { text: '', question: 'What is virtual memory?', assessment: null, card: null };
+      return 'What is virtual memory?';
     }
     if (questions) {
       draftCalls.set(skill, (draftCalls.get(skill) ?? 0) + 1);
@@ -375,30 +399,37 @@ test('maps eagerly queue diagnostics, passing clears a skill, and a miss opens i
   }
 });
 
-test('learn, find the original explanation, and review after disconnecting the model', async (t) => {
+test('tutoring streams native prose and a quiet-period Workflow updates focus and review', async (t) => {
+  const firstText = 'What happens on a write';
+  const remainder = ' to a copy-on-write page?';
+  const releaseText = Promise.withResolvers();
   const reply = 'A write to a shared copy-on-write page faults. The kernel gives the writer a private page.';
   const learnerAnswer = 'The write traps so the child can use a private copy of the page.';
   const secondAnswer = 'The parent keeps the old bytes because the child writes its new page.';
-  const responses = [
-    { text: 'Ready to put virtual memory into practice?', question: 'What happens on a write to a copy-on-write page?', assessment: null, card: null },
-    {
-      text: reply, question: 'What does the parent process see after the write?',
-      assessment: { grade: 'demonstrated', quote: learnerAnswer },
-      card: { prompt: 'What happens on a write to a shared copy-on-write page?', answer: 'The kernel gives the writer a private page.' },
-    },
-    { text: 'Think about which process owns each physical page.', question: null, assessment: null, card: null },
-    {
-      text: 'The parent sees the old bytes. Its mapping did not change.', question: 'What does a second write by the child do?',
-      assessment: { grade: 'demonstrated', quote: secondAnswer },
-      card: { prompt: 'What does the parent see after a child writes to a copy-on-write page?', answer: 'The parent sees the old bytes.' },
-    },
-  ];
-  const worker = await openPilot(t, openRouter(({ skill, action }) => {
-    if (!skill) return { skills: Object.keys(diagnostics) };
-    if (!action) return { questions: diagnostics[skill] };
-    if (action === 'tell') return JSON.stringify({ text: 'Do not accept JSON in assistant text.', question: null, assessment: null, card: null });
-    return responses.shift();
-  }));
+  const nextFocus = 'Explain what the parent sees after the child writes again.';
+  const topicFocus = 'Compare page mappings before and after a write.';
+  const cardPrompt = 'What happens on a write to a shared copy-on-write page?';
+  const cardAnswer = 'The kernel gives the writer a private page.';
+  let dreams = 0;
+  const worker = await openPilot(t, openRouter(({ topic, skill, action, input, turns }) => {
+    if (turns) {
+      dreams++;
+      const first = turns.find(turn => turn.learner?.text === learnerAnswer);
+      const second = turns.find(turn => turn.learner?.text === secondAnswer);
+      assert.ok(first && second, 'Dreaming reads the settled conversation after the quiet period');
+      return {
+        evidence: [{ turnId: second.id, learnerId: second.learner.id, quote: secondAnswer,
+          observation: 'Distinguishes the parent mapping from the child’s copied page.' }],
+        nextFocus, topicFocus,
+        card: { turnId: first.id, tutorId: first.tutor.id, prompt: cardPrompt, answer: cardAnswer },
+      };
+    }
+    if (action === 'start') return [{ role: 'assistant', reasoning_content: 'private reasoning' }, firstText, releaseText.promise];
+    if (input === learnerAnswer) return `${reply}\n\nWhat does the parent process see after the write?`;
+    if (input === secondAnswer) return 'The parent sees the old bytes. Its mapping did not change.\n\nWhat does a second write by the child do?';
+    if (!topic) throw new Error(`Unexpected tutoring input: ${input}`);
+    return !skill ? { skills: Object.keys(diagnostics) } : { questions: diagnostics[skill] };
+  }), true, '5500');
   const client = browser(worker);
   const outsider = browser(worker, rejectedJWT);
   await connectFixture(client);
@@ -406,50 +437,93 @@ test('learn, find the original explanation, and review after disconnecting the m
   const topicPath = `/topics/${topic.id}`;
   const plan = await completed(client, topicPath, 'plan', await client.request(topicPath));
   assert.deepEqual(plan.skills.map((skill) => skill.name), ['Virtual memory', 'Scheduling']);
-  const skill = plan.skills[0];
-  const lessonPath = `${topicPath}/skills/${skill.id}`;
+  const lessonPath = `${topicPath}/skills/${plan.skills[0].id}`;
   const turn = async (body) => completed(client, lessonPath, 'turn', await client.request(lessonPath, { method: 'POST', body }));
-  const start = await turn({ id: crypto.randomUUID(), kind: 'start' });
-  assert.equal(start.messages.at(-1).text, 'What happens on a write to a copy-on-write page?');
-  const noArtifact = await client.request(lessonPath, { method: 'POST', body: { id: crypto.randomUUID(), kind: 'tell' } });
-  const failed = await completed(client, lessonPath, 'turn', noArtifact, 'failed');
-  assert.deepEqual(failed.messages, start.messages, 'Plain model text must not be published or reuse the previous turn');
-
+  const start = { id: crypto.randomUUID(), kind: 'start' };
+  const streamPath = `${lessonPath}/stream?operationId=${start.id}`;
+  const pending = await client.request(lessonPath, { method: 'POST', body: start });
+  assert.equal(pending.turn.status, 'pending');
+  const showPartial = async () => {
+    const response = await client.stream(streamPath);
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-type'), /text\/event-stream/);
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let text = '';
+    while (!text.includes(firstText)) {
+      const frame = await reader.read();
+      assert.equal(frame.done, false, `No partial response: ${text}`);
+      text += decoder.decode(frame.value, { stream: true });
+    }
+    assert.match(text, /event: text/);
+    assert.doesNotMatch(text, /private reasoning|copy-on-write page/);
+    return reader;
+  };
+  try {
+    assert.equal((await outsider.stream(streamPath)).status, 403);
+    assert.equal((await client.stream(`${topicPath}/skills/${plan.skills[1].id}/stream?operationId=${start.id}`)).status, 404);
+    await (await showPartial()).cancel();
+    const resumedStream = await showPartial();
+    assert.equal((await client.request(lessonPath)).turn.status, 'pending', 'Text arrives before the Pi submission settles');
+    releaseText.resolve(remainder);
+    let tail = '';
+    const decoder = new TextDecoder();
+    for (;;) {
+      const { done, value } = await resumedStream.read();
+      if (done) break;
+      tail += decoder.decode(value, { stream: true });
+    }
+    assert.match(tail, /event: settled/);
+  } finally {
+    releaseText.resolve(remainder);
+  }
+  const started = await completed(client, lessonPath, 'turn', await client.request(lessonPath));
+  assert.deepEqual(started.messages.map(message => message.text), [firstText + remainder]);
   const answer = { id: crypto.randomUUID(), kind: 'answer', text: learnerAnswer };
   const learned = await turn(answer);
   assert.match(learned.messages.at(-1).text, /private page/);
-  assert.equal(learned.saved[0]?.prompt, 'What happens on a write to a shared copy-on-write page?');
-  const duplicate = await turn(answer);
-  assert.equal(duplicate.messages.filter((message) => message.text === learnerAnswer).length, 1);
-  await turn({ id: crypto.randomUUID(), kind: 'hint' });
-  await turn({ id: crypto.randomUUID(), kind: 'answer', text: secondAnswer });
-  assert.equal((await client.request(topicPath)).skills[0].level, 'Practiced');
+  assert.deepEqual(learned.saved, [], 'The lesson does not wait for dreaming');
+  const last = { id: crypto.randomUUID(), kind: 'answer', text: secondAnswer };
+  const lastTurn = await turn(last);
+  assert.equal(lastTurn.messages.filter(message => message.text === learnerAnswer).length, 1);
+  assert.equal((await client.request(topicPath)).skills[0].level, 'Unassessed', 'Tutoring prose does not claim mastery');
+  const limit = Date.now() + 12000;
+  let reflected = await client.request(topicPath);
+  while (!reflected.skills[0].nextFocus && Date.now() < limit) {
+    await delay(60);
+    reflected = await client.request(topicPath);
+  }
+  assert.equal(reflected.skills[0].nextFocus, nextFocus);
+  assert.equal(reflected.nextFocus, topicFocus);
+  assert.equal(reflected.skills[0].level, 'Unassessed', 'Dream evidence is not an automatic grade');
+  assert.equal(dreams, 1, 'The newer answer supersedes the previous Workflow');
+  assert.deepEqual((await turn(last)).messages, lastTurn.messages);
 
   await client.request('/provider', { method: 'DELETE' });
   await worker.unsafeEvictDurableObject('sneakstudy-test', 'Learner', { name: 'camden' });
+  assert.equal((await client.request(topicPath)).skills[0].nextFocus, nextFocus);
   const resumed = await client.request(lessonPath);
-  assert.equal(resumed.messages.at(-1).text.includes('second write'), true);
+  assert.deepEqual(resumed.messages, lastTurn.messages);
+  assert.equal(resumed.saved[0]?.prompt, cardPrompt);
   const hits = await client.request('/search?q=copy-on-write');
-  assert.ok(hits.some((hit) => hit.kind === 'lesson' && resumed.messages.some((message) => message.id === hit.sourceId && message.text.includes(reply))));
-  assert.ok(hits.some((hit) => hit.kind === 'review' && hit.id === learned.saved[0].id));
+  assert.ok(hits.some(hit => hit.kind === 'lesson' && resumed.messages.some(message => message.id === hit.sourceId && message.text.includes(reply))));
+  assert.ok(hits.some(hit => hit.kind === 'review' && hit.id === resumed.saved[0].id));
   await outsider.request('/search?q=copy-on-write', { status: 403 });
   await outsider.request('/review', { status: 403 });
 
   const batch = await client.request(`/review?topicId=${topic.id}`);
-  const card = batch.find((entry) => entry.id === learned.saved[0].id);
-  const flagged = batch.find((entry) => entry.id !== card?.id);
-  assert.equal(card?.answer, 'The kernel gives the writer a private page.');
-  assert.ok(flagged);
-  await client.request(`/review/${flagged.id}/flag`, { method: 'POST' });
+  assert.equal(batch.length, 1, 'Replay does not duplicate a card');
+  const [card] = batch;
+  assert.equal(card.answer, cardAnswer);
+  assert.equal(card.sourceId, learned.messages.at(-1).id);
   const rating = { id: crypto.randomUUID(), cardId: card.id, revision: card.revision, rating: 'good' };
   await client.request('/review', { method: 'POST', body: rating });
   await client.request('/review', { method: 'POST', body: rating });
   await client.request('/review', { method: 'POST', body: { ...rating, id: crypto.randomUUID() }, status: 409 });
   assert.deepEqual(await client.request('/review'), []);
-  assert.equal((await client.request('/home')).connected, false);
 });
 
-test('a previous-release lesson keeps its history, evidence and review links when tutoring resumes', async (t) => {
+test('native Pi tutoring preserves previous-release history, grades, and review links', async (t) => {
   const topic = { id: crypto.randomUUID(), name: 'Operating systems' };
   const skill = { id: crypto.randomUUID(), name: 'Virtual memory' };
   const topicPath = `/topics/${topic.id}`;
@@ -466,17 +540,13 @@ test('a previous-release lesson keeps its history, evidence and review links whe
   const oldCard = { id: crypto.randomUUID(), prompt: firstCheck };
   const cardAnswer = 'The writer receives a private page.';
   const answer = { id: crypto.randomUUID(), kind: 'answer', text: 'The parent still sees the original bytes.' };
-  const reply = {
-    text: 'The child writes to a separate physical page, so the original bytes stay visible to the parent.',
-    question: 'What happens on the next write by the child?',
-    assessment: { grade: 'demonstrated', quote: answer.text },
-    card: null,
-  };
+  const reply = 'The child writes to a separate physical page, so the original bytes stay visible to the parent.\n\nWhat happens on the next write by the child?';
   let answerRequests = 0;
-  const worker = await openPilot(t, openRouter(({ action, openQuestion }) => {
+  const worker = await openPilot(t, openRouter(({ input }, history) => {
     answerRequests++;
-    assert.equal(action, 'answer');
-    assert.equal(openQuestion, openCheck);
+    assert.equal(input, answer.text);
+    const previous = history.findLast(message => message.role === 'assistant');
+    assert.match(typeof previous?.content === 'string' ? previous.content : previous?.content.map(({ text }) => text).join('') ?? '', /What does the parent process see/);
     return reply;
   }));
   const client = browser(worker);
@@ -515,11 +585,12 @@ test('a previous-release lesson keeps its history, evidence and review links whe
 
   await worker.unsafeEvictDurableObject('sneakstudy-test', 'Learner', learner);
   const result = await completed(client, lessonPath, 'turn', await client.request(lessonPath, { method: 'POST', body: answer }));
-  const newTutor = { id: `${answer.id}:tutor`, role: 'tutor', text: `${reply.text}\n\n${reply.question}` };
+  const newTutor = result.messages.at(-1);
+  assert.equal(newTutor.text, reply);
   const allMessages = [...oldMessages, { id: `${answer.id}:learner`, role: 'learner', text: answer.text }, newTutor];
   assert.deepEqual(result.messages, allMessages);
   assert.deepEqual(result.saved, [oldCard]);
-  assert.equal((await client.request(topicPath)).skills[0].level, 'Independent', 'The new check builds on the old lesson evidence');
+  assert.equal((await client.request(topicPath)).skills[0].level, 'Practiced', 'Native turns preserve the existing lesson grade');
   assert.deepEqual(await sql.exec('SELECT id, role, text FROM tutor_messages WHERE skill_id = ? ORDER BY seq', skill.id), oldMessages,
     'The new turn must not be written back to the legacy message table');
 
@@ -535,7 +606,7 @@ test('a previous-release lesson keeps its history, evidence and review links whe
   await worker.unsafeEvictDurableObject('sneakstudy-test', 'Learner', learner);
   const recovered = await completed(client, lessonPath, 'turn', await client.request(lessonPath));
   assert.deepEqual(recovered.messages, allMessages);
-  assert.equal((await client.request(topicPath)).skills[0].level, 'Independent');
+  assert.equal((await client.request(topicPath)).skills[0].level, 'Practiced');
   assert.equal(answerRequests, 1, 'Recovering SQL projections does not call the tutor again');
   const [review] = await client.request(`/review?topicId=${topic.id}`);
   assert.equal(review?.id, oldCard.id);

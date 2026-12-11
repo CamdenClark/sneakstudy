@@ -1,5 +1,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import { z } from 'zod';
+import { Dreamer } from './dream';
+import type { DreamParams } from './dream-contract';
 import { ApiError, json, readJson } from './http';
 import { Memory } from './memory';
 import { ProviderCredential } from './provider';
@@ -9,6 +11,8 @@ import { Tutor, TutorError } from './tutor';
 export interface Env {
   LEARNER: DurableObjectNamespace<Learner>;
   ASSETS: Fetcher;
+  DREAM: Workflow<DreamParams>;
+  DREAM_IDLE_MS?: string;
   ACCESS_ISSUER?: string;
   ACCESS_AUDIENCE?: string;
   ACCESS_EMAIL?: string;
@@ -37,7 +41,24 @@ export class Learner extends DurableObject<Env> {
     getKey: () => this.credential.get(),
     saveCard: (input) => this.memory.saveCard(input),
     indexLesson: (source) => this.memory.indexLesson(source),
+    queueDream: async input => {
+      const params = { ...input, learnerId: this.ctx.id.toString() };
+      try {
+        await this.env.DREAM.create({ id: input.operationId, params });
+      } catch (error) {
+        if (!(error instanceof Error) || !error.message.includes('(instance.already_exists)')) throw error;
+      }
+    },
   });
+  private readonly dreamer = new Dreamer(this.ctx.storage, this.tutor.pi, input => this.memory.saveCard(input));
+
+  async dream(params: DreamParams) {
+    const replay = await this.dreamer.resume(params);
+    if (replay) return replay;
+    if (!await this.credential.connected()) return { status: 'skipped' as const };
+    const source = await this.tutor.dreamSource(params.topicId, params.skillId, params.operationId);
+    return source ? this.dreamer.run(params, source) : { status: 'skipped' as const };
+  }
 
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
@@ -72,14 +93,19 @@ export class Learner extends DurableObject<Env> {
           const { name, id } = await readJson(request, topicBody);
           return json(await this.tutor.createTopic(name, id), 201);
         }
-        if (parts.length === 2 && method === 'GET') return json(await this.tutor.getTopic(resourceId));
+        if (parts.length === 2 && method === 'GET') {
+          return json(await this.dreamer.decorateTopic(await this.tutor.getTopic(resourceId)));
+        }
         if (parts.length === 3 && action === 'plan' && method === 'POST') {
           const input = await readJson(request, planBody);
-          return json(await this.tutor.plan(resourceId, input.id));
+          return json(await this.dreamer.decorateTopic(await this.tutor.plan(resourceId, input.id)));
         }
         if (parts.length === 4 && action === 'skills') {
           if (method === 'GET') return json(await this.tutor.getLesson(resourceId, itemId));
           if (method === 'POST') return json(await this.tutor.turn(resourceId, itemId, await readJson(request, turnBody)));
+        }
+        if (parts.length === 5 && action === 'skills' && parts[4] === 'stream' && method === 'GET') {
+          return await this.tutor.streamLesson(resourceId, itemId, url.searchParams.get('operationId') ?? '', request.signal);
         }
         if (parts.length === 5 && action === 'skills' && parts[4] === 'diagnostic') {
           if (method === 'GET') return json(await this.tutor.getDiagnostic(resourceId, itemId));

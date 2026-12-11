@@ -114,7 +114,7 @@
         <ol>
           <li>Choose a suggested topic or type your own. Sneakstudy builds the subtopic map and starts preparing each subtopic’s diagnostic as soon as the map is ready.</li>
           <li>Answer three multiple-choice diagnostic questions. Get all three right to clear that subtopic without a lesson. If you miss one, open a separate lesson that starts with the missed concept. Sneakstudy prepares the lesson while you answer.</li>
-          <li>At a stopping point, see what you covered and which questions Sneakstudy saved for review. Each prompt covers one idea and makes sense without the lesson open. You don’t have to write cards.</li>
+          <li>Talk with the tutor and see its reply as it’s written. After a short pause, Sneakstudy pulls out what you demonstrated, suggests what to practice next, and can save a recall question from what the tutor actually explained.</li>
         </ol>
         <p>The tutor draws from <a href="https://github.com/janestreet/agent_skills/blob/master/socratic-tutor/SKILL.md">Jane Street’s Socratic Tutor</a>: keep explanations short, adjust to the answer, and ask the learner to try again from a different angle.</p>
       </section>
@@ -128,7 +128,7 @@
         <p class="eyebrow">Journey 03</p>
         <h2 id="return-title">“Where did I leave off?”</h2>
         <p>Open <strong>Operating systems</strong> to see which skills you’ve practiced and what you can do without help. <strong>Resume</strong> takes you back to the question you left. Search for “copy-on-write” to find both the saved prompt and the lesson where you worked it out.</p>
-        <p>Passing the diagnostic clears a subtopic. <strong>Independent</strong> requires demonstrated recall in a lesson. Review self-ratings only decide when a question comes back.</p>
+        <p>Passing the diagnostic clears a subtopic. A suggested next step isn’t a mastery grade. Review self-ratings only decide when a question comes back.</p>
       </section>
       <section id="later" aria-labelledby="later-title">
         <h2 id="later-title">Later journeys</h2>
@@ -141,7 +141,7 @@
       <section id="ship" aria-labelledby="ship-title">
         <h2 id="ship-title">First release: learn → review → return</h2>
         <p>Deploy a private pilot on Cloudflare Workers. Sign in with an email code, then authorize OpenRouter before your first lesson. Saved reviews don’t require OpenRouter. Test the whole journey with one topic before adding subscription providers or deeper review modes.</p>
-        <p><strong>Build boundary:</strong> the authenticated Worker routes each learner to one SQLite-backed Durable Object. One <a href="https://developers.cloudflare.com/agents/harnesses/pi/">Pi harness</a> runs inside it, with separate conversations for model work and a durable document for each lesson. Pi saves the transcript, current question, and recall evidence so the learner can pick up where they left off. Sneakstudy manages full-text search and <a href="https://github.com/open-spaced-repetition/ts-fsrs">FSRS</a> review scheduling without a model call.</p>
+        <p><strong>Build boundary:</strong> one SQLite-backed Durable Object per learner. <a href="https://developers.cloudflare.com/agents/harnesses/pi/">Pi Durable</a> owns the tutor conversations and the skill and subskill documents. A <a href="https://developers.cloudflare.com/workflows/">Cloudflare Workflow</a> waits for a pause, then asks a separate Pi conversation to extract evidence and propose study adjustments. Search and <a href="https://github.com/open-spaced-repetition/ts-fsrs">FSRS</a> scheduling still work without calling a model. See the <a href="tutor-reference.html">tutor reference</a>.</p>
         <p><strong>Pilot checks:</strong> reopen a lesson after a refresh, review with the model disconnected, and retry a rating without counting it twice. Before opening signups, verify account isolation, export, and deletion. After a week, ask learners to recall a few ideas without hints; track how many try and how many remember.</p>
       </section>
     </main>

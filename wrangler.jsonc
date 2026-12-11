@@ -14,5 +14,6 @@
   "durable_objects": {
     "bindings": [{ "name": "LEARNER", "class_name": "Learner" }]
   },
+  "workflows": [{ "name": "sneakstudy-dream", "binding": "DREAM", "class_name": "DreamWorkflow" }],
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Learner"] }]
 }

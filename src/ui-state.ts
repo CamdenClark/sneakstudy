@@ -59,29 +59,94 @@ export function useResource<T>(call: Request, path: string | null) {
 // A successful mutation can start a new polling cycle after the initial read has stopped.
 export function useWork<T>(call: Request, path: string, getJob: (value: T) => Job | null) {
   const resource = useResource<T>(call, path);
-  const waiting = resource.value !== null && getJob(resource.value)?.status === 'pending';
-  const [pollError, setPollError] = useState('');
+  const pending = resource.value === null ? null : getJob(resource.value);
+  const jobId = pending?.status === 'pending' ? pending.id : null;
+  const [failure, setFailure] = useState<{ jobId: string; message: string } | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const pollError = failure && failure.jobId === jobId ? failure.message : '';
+  const retryPoll = useCallback(() => {
+    setFailure(null);
+    setAttempt(n => n + 1);
+  }, []);
   const { setValue } = resource;
   useEffect(() => {
-    if (!waiting || pollError) return;
+    if (!jobId || pollError) return;
     const abort = new AbortController();
-    let timer = window.setTimeout(poll, 900);
-    async function poll() {
+    const poll = async () => {
       try {
         const updated = await call<T>(path, { signal: abort.signal });
         if (abort.signal.aborted) return;
         setValue(updated);
-        if (getJob(updated)?.status === 'pending') timer = window.setTimeout(poll, 1_000);
+        const next = getJob(updated);
+        if (next?.id === jobId && next.status === 'pending') timer = window.setTimeout(poll, 1_000);
       } catch (cause) {
-        if (!abort.signal.aborted) setPollError(describe(cause, 'Couldn’t check progress. Try again.'));
+        if (!abort.signal.aborted) setFailure({ jobId, message: describe(cause, 'Couldn’t check progress. Try again.') });
       }
-    }
+    };
+    let timer = window.setTimeout(poll, attempt ? 0 : 900);
     return () => {
       abort.abort();
       window.clearTimeout(timer);
     };
-  }, [waiting, pollError, call, path, getJob, setValue]);
-  return { ...resource, waiting, pollError, retryPoll: () => setPollError('') };
+  }, [jobId, pollError, attempt, call, path, getJob, setValue]);
+  return { ...resource, waiting: jobId !== null, pollError, retryPoll };
+}
+
+async function readTurnStream(path: string, id: string, signal: AbortSignal, text: (answer: string) => void, settled: () => void) {
+  const response = await fetch(`/api${path}/stream?${new URLSearchParams({ operationId: id })}`, {
+    headers: { Accept: 'text/event-stream' }, credentials: 'same-origin', cache: 'no-store', redirect: 'manual', signal,
+  });
+  if (!response.body) return;
+  if (!response.ok || !response.headers.get('Content-Type')?.startsWith('text/event-stream')) {
+    await response.body.cancel();
+    return;
+  }
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = '';
+  try {
+    while (!signal.aborted) {
+      const { value, done } = await reader.read();
+      if (done || signal.aborted) return;
+      buffer += value;
+      for (let boundary = /\r?\n\r?\n/.exec(buffer); boundary; boundary = /\r?\n\r?\n/.exec(buffer)) {
+        const frame = buffer.slice(0, boundary.index);
+        buffer = buffer.slice(boundary.index + boundary[0].length);
+        let event = '';
+        const data: string[] = [];
+        for (const line of frame.split(/\r?\n/)) {
+          if (line.startsWith('event:')) event = line.slice(6).trimStart();
+          else if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
+        }
+        if (event === 'settled') {
+          settled();
+          return;
+        }
+        if (event === 'text') {
+          const payload: unknown = JSON.parse(data.join('\n'));
+          if (payload && typeof payload === 'object' && 'text' in payload && typeof payload.text === 'string') text(payload.text);
+        }
+      }
+    }
+  } finally {
+    try {
+      await reader.cancel();
+    } finally {
+      reader.releaseLock();
+    }
+  }
+}
+
+// Streaming is provisional. The canonical POST/GET flow still works if the
+// stream is unsupported, blocked, or interrupted.
+export function useTurnStream(path: string, id: string | null, settled: () => void) {
+  const [live, setLive] = useState<{ id: string; text: string } | null>(null);
+  useEffect(() => {
+    if (!id) return;
+    const abort = new AbortController();
+    void readTurnStream(path, id, abort.signal, text => setLive({ id, text }), settled).catch(() => {});
+    return () => abort.abort();
+  }, [path, id, settled]);
+  return live?.id === id ? live.text : '';
 }
 
 export function useOperation<Input extends { id: string }, Result>(call: Request, path: string, accept: (value: Result, input: Input) => void) {
